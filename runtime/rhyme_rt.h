@@ -4,9 +4,9 @@
 // query computes here must match what it computes there. The API need not
 // mirror rt.* function by function -- an rt helper may become a C-natural
 // primitive plus emitted code, e.g. rt.stateful.update is a store through
-// rh_slot. Where results could differ -- numeric coercion, number formatting,
-// null -- this file follows JavaScript, because the test corpus compares
-// output against the JS backend.
+// rh_slot. Where results could differ -- numeric coercion, number to string
+// conversion, null -- this file follows JavaScript, because the test corpus
+// compares output against the JS backend.
 //
 // Deliberate divergences from JS:
 // - array indices are integer keys (0, 1, ...), not the strings "0", "1", ...
@@ -19,9 +19,13 @@
 //   the running sum
 // - writing below a borrowed input object writes into a copy of it; JS
 //   mutates the input in place
+// - non-integral doubles in the printed result use C's %.17g, not JS's
+//   shortest form: 0.1 prints as 0.10000000000000001. Same value when parsed
+//   back; different text.
 //
 // Values are a tagged union. Data read from an input document is BORROWED from
-// the mmap'd yyjson document (tag RH_JSON), so loading stays zero-copy;
+// the yyjson document (tag RH_JSON), read into memory once at load, so
+// reading values out of it copies nothing;
 // computed values are native. Everything allocated here comes from a bump
 // arena that is never freed until the process exits.
 
@@ -54,7 +58,9 @@ static rh_arena rh_mem = {0};
 #define RH_CHUNK_MIN (1 << 20)
 
 static inline void *rh_alloc(size_t n) {
-  n = (n + 15) & ~(size_t)15; // keep 16-byte alignment
+  // sizes round up to 16 bytes; blocks are 8-byte aligned (data sits at
+  // offset 24 of its chunk), which is all rh_val needs
+  n = (n + 15) & ~(size_t)15;
   rh_chunk *c = rh_mem.head;
   if (!c || c->cap - c->used < n) {
     size_t cap = n > RH_CHUNK_MIN ? n : RH_CHUNK_MIN;
@@ -297,11 +303,15 @@ static inline int rh_num_to_str(char *out, size_t cap, double d) {
   return (int)(o - out);
 }
 
-// As JSON.stringify writes a number: like toString, but NaN and infinity have
-// no JSON syntax and come out as null.
+// A double in the printed result: C's %.17g, which reads back as the same
+// double, though not always as the shortest such string (0.1 prints as
+// 0.10000000000000001, 1e20 as 1e+20). NaN and infinity have no JSON syntax
+// and come out as null, as JSON.stringify writes them. String conversion
+// (rh_num_to_str) keeps the JavaScript rules: its result is a value -- a key,
+// a concatenation -- not output.
 static inline int rh_fmt_double(char *out, size_t cap, double d) {
   if (isnan(d) || isinf(d)) return snprintf(out, cap, "null");
-  return rh_num_to_str(out, cap, d);
+  return snprintf(out, cap, "%.17g", d);
 }
 
 // ----- string conversion: JavaScript's String(x) -----
@@ -836,9 +846,9 @@ static inline rh_str rh_key_name(rh_val k, char buf[16]) {
 
 // ----- maps -----
 //
-// Insertion-ordered, because JSON.stringify of a JS object follows insertion
-// order -- except for integer-like keys, which come first in ascending numeric
-// order. rh_map_print reproduces both rules.
+// Insertion-ordered, as JSON.stringify of a JS object mostly is. JS moves
+// integer-like keys first, in ascending numeric order; rh_print_map does not
+// (a divergence, see the top of this file).
 
 typedef struct {
   rh_val key; // canonical (see map keys)
@@ -1227,16 +1237,29 @@ static inline bool rh_iter_next(rh_iter *it, rh_val *key, rh_val *val) {
     it->i += cp >= 0x10000 ? 2 : 1;
     return true;
   }
+  if (it->obj.tag == RH_MAP || it->obj.tag == RH_ARR) {
+    // entries holding undefined are skipped, as rt.entries skips them -- a
+    // slot rh_slot created but nothing filled, say. (Input containers have
+    // none: JSON has no undefined.)
+    while (it->i < it->n) {
+      uint32_t i = it->i++;
+      rh_val v;
+      if (it->obj.tag == RH_MAP) {
+        rh_entry *e = &it->obj.u.map->entries[i];
+        v = e->val;
+        *key = e->key;
+      } else {
+        v = it->obj.u.arr->items[i];
+        *key = rh_i64(i);
+      }
+      if (v.tag == RH_UNDEF) continue;
+      *val = v;
+      return true;
+    }
+    return false;
+  }
   if (it->i >= it->n) return false;
-  if (it->obj.tag == RH_MAP) {
-    // a slot holding undefined is still a key, as in JS
-    rh_entry *e = &it->obj.u.map->entries[it->i];
-    *key = e->key;
-    *val = e->val;
-  } else if (it->obj.tag == RH_ARR) {
-    *key = rh_i64(it->i);
-    *val = it->obj.u.arr->items[it->i];
-  } else if (yyjson_is_obj(it->obj.u.json)) {
+  if (yyjson_is_obj(it->obj.u.json)) {
     yyjson_val *k = yyjson_obj_iter_next(&it->jit.obj_it);
     if (!k) return false;
     // an index-like name is an integer, as it would be in a map

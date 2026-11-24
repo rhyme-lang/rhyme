@@ -90,6 +90,9 @@ let compile = async ({ cFile, out, compiler, optFlags, cFlags, includePaths,
     }
   }
   if (needsCublas) flags.push("-lcublas")
+  // libm: the runtimes call fmod, trunc, ... On Linux/glibc they live in a
+  // separate library; on macOS libSystem has them and -lm is a no-op.
+  flags.push("-lm")
 
   // user flags last, so they win on conflicting options
   flags.push(...(cFlags || []))

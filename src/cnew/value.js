@@ -28,7 +28,7 @@
 //
 // Unboxed representations have no spare state for "missing", so they will
 // carry it beside the value as `cond`: a C boolean expression that is true
-// when the value is absent. condOf/presentOf already answer for any repr, so
+// when the value is absent. guard/presentOf already answer for any repr, so
 // call sites written against them will not change when those arrive.
 
 const REPR = {
