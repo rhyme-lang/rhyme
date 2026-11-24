@@ -203,16 +203,6 @@ static inline rh_str rh_str_lit(const char *p, uint32_t n) {
   return s;
 }
 
-// Copy into the arena. Needed only when the bytes are transient -- in practice
-// the stack buffers numbers are rendered into.
-static inline rh_str rh_str_dup(const char *p, uint32_t n) {
-  char *d = (char *)rh_alloc(n + 1);
-  memcpy(d, p, n);
-  d[n] = 0;
-  rh_str s = {d, n};
-  return s;
-}
-
 static inline unsigned long rh_hash_str(const char *s, uint32_t n) {
   unsigned long h = 5381;
   for (uint32_t i = 0; i < n; i++) h = ((h << 5) + h) + (unsigned char)s[i];
@@ -1056,9 +1046,9 @@ static inline rh_val rh_pure_flatten(int n, ...) {
 //
 // update_init copies whatever has typeof "object": a map, a borrowed JSON
 // object (materialized, since the copy has to be mutable), an array (spread
-// into index keys "0", "1", ...) and null (spread into {}). Anything else
+// into index keys 0, 1, ...) and null (spread into {}). Anything else
 // comes back unchanged, matching update_init's own `return x0`.
-static inline rh_val rh_map_copy(rh_val v) {
+static inline rh_val rh_update_init(rh_val v) {
   if (v.tag == RH_MAP) {
     rh_map *src = v.u.map;
     rh_map *m = rh_map_new();
@@ -1433,7 +1423,7 @@ static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
     if (cur->tag != RH_MAP) {
       if (rh_is_nullish(*cur)) *cur = rh_mapv(rh_map_new());
       // a borrowed input object is read-only: write into a copy of it
-      else if (cur->tag == RH_JSON && yyjson_is_obj(cur->u.json)) *cur = rh_map_copy(*cur);
+      else if (cur->tag == RH_JSON && yyjson_is_obj(cur->u.json)) *cur = rh_update_init(*cur);
       else return NULL; // not an object: cannot descend
     }
     rh_entry *e = rh_map_slot(cur->u.map, keys[i], NULL);

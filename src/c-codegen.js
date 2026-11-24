@@ -15,8 +15,10 @@
 // Common subexpressions (gets, refs, pure ops) are computed once per block
 // (see "common subexpressions" below), and each input file is parsed once.
 //
-// C text helpers (symbols, literals, key arrays, indentation) are in
-// cnew/utils.js, value representations in cnew/value.js.
+// Generic C syntax builders are in cgen/c-emitter.js (shared with the "c"
+// backend), c-new's naming and literals (symbols, string literals, key
+// arrays, indentation) in cnew/utils.js, value representations in
+// cnew/value.js.
 //
 // The file is in four parts:
 //
@@ -33,10 +35,10 @@
 //   loadJSON "f"        rh_val in<k>, loaded once at the top of main()
 
 const build = require("./cgen/build")
-const { runtime } = require("./simple-runtime")
 const { pretty } = require("./prettyprint")
-const { value, asBoxed, presentOf } = require("./cnew/value")
-const { c, cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
+const { value, unionDeps, asBoxed, ctypeOf, presentOf } = require("./cnew/value")
+const { c } = require("./cgen/c-emitter")
+const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
 
 
 // ----- state -----
@@ -81,16 +83,20 @@ let isDeepVarStr = s => s.startsWith("**")
 // unique across main(). No cVar starts with it, p, v or e (user vars become
 // x..., loopgen's are K<n> / D<n>).
 
-let newCtx = () => ({ fresh: 0 })
+let newCtx = () => ({ names: 0 })
 
-let fresh = (ctx, prefix) => prefix + (ctx.fresh++)
+let newName = (ctx, prefix) => prefix + (ctx.names++)
+
+// declare the C local a value lives in: `<type> <x.expr>[ = init];`, the
+// type from the value's representation
+let declareLocal = (buf, x, init) => c.declareVar(buf)(ctypeOf(x), x.expr, init)
 
 // A scope mirrors emitStmListLowLevel's, with the C side of each binding:
 //   buf    the line buffer being written
 //   vars   Rhyme var -> the value it is bound to (cnew/value.js)
 //   gens   filter index -> the value of gen<i>, for filters in scope
 //   cse    the shared-subexpression table of the current C block (below)
-//   ctx    the per-program counter for fresh names
+//   ctx    the per-program counter for new names
 // A child scope is a new C block: emitters open one for every { they emit
 // expressions into.
 let childScope = scope => ({
@@ -130,25 +136,18 @@ let childScope = scope => ({
 // per-tmp kills find nothing to drop; they guard that invariant, which is not
 // checked anywhere, rather than enforce it.
 //
-// Not shared: values that may be a fresh container ({} and [] constants,
-// mkset, mkTuple, flatten, singleton) or computed from one: two uses must get
-// two containers, since either may be stored and then mutated. Bare names and
+// Not shared: values that may be a new object made by this evaluation ({}
+// and [] constants, mkset, mkTuple, flatten, singleton) or computed from one
+// -- the `unshared` flag of cnew/value.js: two uses must get two objects,
+// since either may be stored and then mutated. Bare names and
 // constants are not worth a local.
 //
 // settings.cse = false turns it off (for comparisons).
 
 const HEAP = "$heap"
-const NO_DEPS = new Set()
-
-let depsOf = x => x.deps ?? NO_DEPS
-let unionDeps = xs => {
-  let s = new Set()
-  for (let x of xs) for (let d of depsOf(x)) s.add(d)
-  return s
-}
 
 // a value read from a C name: a loop binding, gen<i>, tmp<i>, proj<id>
-let bound = (name, deps = []) => ({ ...value.boxed(name), deps: new Set([name, ...deps]) })
+let bound = (name, deps = []) => value.boxed(name, { deps: new Set([name, ...deps]) })
 
 let newLayer = parent => ({ entries: new Map(), parent })
 
@@ -167,13 +166,12 @@ let cseOn = () => settings.cse !== false
 let shareCall = (scope, f, args) => {
   let text = c.call(f, ...args.map(x => asBoxed(x).expr))
   let deps = unionDeps(args)
-  if (args.some(x => x.fresh)) return { ...value.boxed(text), deps, fresh: true }
-  if (!cseOn()) return { ...value.boxed(text), deps }
+  if (args.some(x => x.unshared)) return value.boxed(text, { deps, unshared: true })
+  if (!cseOn()) return value.boxed(text, { deps })
   let hit = lookup(scope.cse, text)
   if (hit) return hit
-  let e = fresh(scope.ctx, "e")
-  c.declareVar(scope.buf)("rh_val", e, text)
-  let x = { ...value.boxed(e), deps }
+  let x = value.boxed(newName(scope.ctx, "e"), { deps })
+  declareLocal(scope.buf, x, text)
   scope.cse.entries.set(text, x)
   return x
 }
@@ -182,7 +180,7 @@ let shareCall = (scope, f, args) => {
 // text reuses the gen (a raw get re-evaluating a filter, hard mode)
 // (with src's deps: over a tmp, a write to it must kill the entry)
 let rememberGet = (scope, src, key, gen) => {
-  if (!cseOn() || src.fresh) return
+  if (!cseOn() || src.unshared) return
   let text = c.call("rh_get", asBoxed(src).expr, asBoxed(key).expr)
   scope.cse.entries.set(text, { ...gen, deps: unionDeps([gen, src, key]) })
 }
@@ -216,7 +214,7 @@ let killWrites = (scope, stms) => { for (let d of stms.flatMap(killsOf)) kill(sc
 // take .expr for its rh_val text.
 
 // The rh_val text of a constant. number -> rh_i64 for safe integers, rh_f64
-// otherwise; string -> rh_strv; {} and [] -> a fresh map / array. A non-empty
+// otherwise; string -> rh_strv; {} and [] -> a new map / array. A non-empty
 // object or array literal is an error, as in quoteConst.
 let cConst = k => {
   if (k === undefined) return "rh_undef"
@@ -237,8 +235,8 @@ let cConst = k => {
   throw new Error("c-new: unsupported constant " + JSON.stringify(k))
 }
 
-// {} and [] are fresh containers (see common subexpressions)
-let emitConst = (q, scope) => ({ ...value.boxed(cConst(q.op)), fresh: typeof q.op == "object" && q.op !== null })
+// {} and [] make a new object at each evaluation
+let emitConst = (q, scope) => value.boxed(cConst(q.op), { unshared: typeof q.op == "object" && q.op !== null })
 
 // The constant a var is folded to, or undefined. Same truthiness test as
 // quoteVar and emitStmListLowLevel, so a var is folded here exactly when the
@@ -315,8 +313,8 @@ let pureOps = {
   convert_f32: 1, convert_f64: 1, convert_string: 1,
 }
 
-// pure ops whose result may be a fresh container: not shared
-let freshPureOps = { flatten: true, singleton: true }
+// pure ops whose result may be a new object: not shared
+let unsharedPureOps = { flatten: true, singleton: true }
 
 // pure: rh_pure_<op>(args...). flatten is variadic and takes its argument
 // count first. apply (udfs) is rejected: the callee is a JS closure.
@@ -329,20 +327,20 @@ let emitPure = (q, scope) => {
   let f = "rh_pure_" + q.op
   if (arity != -1 && xs.length != arity)
     throw new Error(`c-new: ${q.op} expects ${arity} arguments -- ` + pretty(q))
-  if (freshPureOps[q.op]) return freshCall(f, arity == -1 ? [xs.length] : [], xs)
+  if (unsharedPureOps[q.op]) return unsharedCall(f, arity == -1 ? [xs.length] : [], xs)
   return shareCall(scope, f, xs)
 }
 
-// a call making a fresh container: never shared
-let freshCall = (f, pre, xs) =>
-  ({ ...value.boxed(c.call(f, ...pre, ...xs.map(x => asBoxed(x).expr))), deps: unionDeps(xs), fresh: true })
+// a call making a new object: never shared
+let unsharedCall = (f, pre, xs) =>
+  value.boxed(c.call(f, ...pre, ...xs.map(x => asBoxed(x).expr)), { deps: unionDeps(xs), unshared: true })
 
-let emitMkset = (q, scope) => freshCall("rh_singleton", [], [emitExpr(q.arg[0], scope)])
+let emitMkset = (q, scope) => unsharedCall("rh_singleton", [], [emitExpr(q.arg[0], scope)])
 
 // mkTuple (settings.mkTuple): rh_mktuple(n, k1, v1, k2, v2, ...)
 let emitMkTuple = (q, scope) => {
   let xs = q.arg.map(x => emitExpr(x, scope))
-  return freshCall("rh_mktuple", [xs.length], xs)
+  return unsharedCall("rh_mktuple", [xs.length], xs)
 }
 
 // loadJSON "f": each distinct path is parsed once, into a local declared at
@@ -387,7 +385,7 @@ let emitExpr1 = (q, scope) => {
     // the js backend's `inp`: parsed from argv[1]
     case "input": return emitInput(q, scope)
     // a hint only informs the analysis; as a value it is {}, as in JS
-    case "hint": return { ...value.boxed(cConst({})), fresh: true }
+    case "hint": return value.boxed(cConst({}), { unshared: true })
     case "mkTuple": return emitMkTuple(q, scope)
     case "stateful": case "prefix": case "update":
       throw new Error("c-new: unexpected nested assignment " + pretty(q))
@@ -423,9 +421,6 @@ let statefulOps = {
   mkset: true,
 }
 
-let statefulInitRequired = q =>
-  q.key == "stateful" && q.mode != "maybe" && (q.op + "_init") in runtime.stateful
-
 // does the expression produce a value not aliased with any mutable one?
 // (simple-codegen.js isFresh, minus udfs)
 let isFresh = q => q.key == "const"
@@ -438,7 +433,7 @@ let checkStateful = q => {
 
 // The initial value of a tmp slot (emitStmInit):
 //   stateful   rh_stateful_<op>_init()
-//   update     e0, or rh_map_copy(e0) unless mode inplace / e0 fresh
+//   update     e0, or rh_update_init(e0) unless mode inplace / e0 fresh
 let emitInitValue = (q, scope) => {
   if (q.key == "stateful") {
     checkStateful(q)
@@ -448,7 +443,7 @@ let emitInitValue = (q, scope) => {
     // the copy matters: the same e0 seeds this slot for every value of the
     // keys outside its own path, and they must not share one map
     let e0 = emitBoxed(q.arg[0], scope).expr
-    return value.boxed(q.mode == "inplace" || isFresh(q.arg[0]) ? e0 : c.call("rh_map_copy", e0))
+    return value.boxed(q.mode == "inplace" || isFresh(q.arg[0]) ? e0 : c.call("rh_update_init", e0))
   }
   throw new Error("c-new: unexpected init " + pretty(q))
 }
@@ -503,9 +498,9 @@ let emitFor = (stm, scope) => {
   if (g1.key == "mkset") {
     let body = childScope(scope)
     // v is the source's value itself, so it depends on what the source does
-    body.vars[v1] = body.gens[i] = bound(v, [...depsOf(srcV)])
+    body.vars[v1] = body.gens[i] = bound(v, [...srcV.deps])
     c.block(buf)(buf => {
-      c.declareVar(buf)("rh_val", v, src)
+      declareLocal(buf, body.vars[v1], src)
       c.if(buf)(presentOf(body.vars[v1]), buf => {
         emitStmList(stm.body, body)
       })
@@ -516,13 +511,13 @@ let emitFor = (stm, scope) => {
     // the gen is a value inside the source (gen0 = tmp0[K]): a write to the
     // source may change it. The key is a string or number: nothing can.
     body.vars[v1] = bound(v)
-    body.gens[i] = bound(gen, [...depsOf(srcV)])
+    body.gens[i] = bound(gen, [...srcV.deps])
     rememberGet(body, srcV, body.vars[v1], body.gens[i])
-    let it = fresh(scope.ctx, "it")
+    let it = newName(scope.ctx, "it")
     c.block(buf)(buf => {
       c.declareVar(buf)("rh_iter", it, c.call("rh_iter_begin", src))
-      c.declareVar(buf)("rh_val", v)
-      c.declareVar(buf)("rh_val", gen)
+      declareLocal(buf, body.vars[v1])
+      declareLocal(buf, body.gens[i])
       c.while(buf)(c.call("rh_iter_next", c.addr(it), c.addr(v), c.addr(gen)), buf => {
         emitStmList(stm.body, body)
       })
@@ -554,13 +549,13 @@ let emitIf = (stm, scope) => {
   // an rh_get already computed here serves as the gen; otherwise gen<i>
   // is declared, and recorded for later gets of the same text
   let text = c.call("rh_get", asBoxed(src).expr, asBoxed(key).expr)
-  let hit = cseOn() && !src.fresh && lookup(scope.cse, text)
+  let hit = cseOn() && !src.unshared && lookup(scope.cse, text)
   let body = childScope(scope)
   body.gens[i] = hit || bound(gen, unionDeps([src, key]))
 
   c.block(buf)(buf => {
     if (!hit) {
-      c.declareVar(buf)("rh_val", gen, text)
+      declareLocal(buf, body.gens[i], text)
       rememberGet(body, src, key, body.gens[i])
     }
     c.if(buf)(presentOf(body.gens[i]), buf => {
@@ -592,7 +587,7 @@ let emitInitStm = (stm, scope) => {
   if (q.fre.length == 0) {
     c.stmt(buf)(c.assign(tmpSym(lhs.op), asBoxed(emitInitValue(q, scope)).expr))
   } else {
-    let slot = fresh(scope.ctx, "p")
+    let slot = newName(scope.ctx, "p")
     c.declarePtr(buf)("rh_val", slot, emitSlot(stm, scope))
     c.if(buf)(c.call("rh_is_nullish", c.deref(slot)), buf => {
       c.stmt(buf)(c.assign(c.deref(slot), asBoxed(emitInitValue(q, childScope(scope))).expr))
@@ -614,10 +609,10 @@ let emitUpdateStm = (stm, scope) => {
   let buf = scope.buf
   c.comment(buf)(`update ${pretty(lhs)} = ${pretty(q)}`)
   if (q.key == "update") {
-    let v = fresh(scope.ctx, "v")
-    c.declareVar(buf)("rh_val", v, emitBoxed(q.arg[2], scope).expr)
+    let v = newName(scope.ctx, "v")
+    declareLocal(buf, value.boxed(v), emitBoxed(q.arg[2], scope).expr)
     c.if(buf)(c.not(c.call("rh_is_undef", v)), buf => {
-      let slot = fresh(scope.ctx, "p")
+      let slot = newName(scope.ctx, "p")
       c.declarePtr(buf)("rh_val", slot, emitSlot(stm, childScope(scope), q.arg[1].vars))
       c.if(buf)(slot, buf => {
         c.stmt(buf)(c.assign(c.deref(slot), v))
@@ -627,7 +622,7 @@ let emitUpdateStm = (stm, scope) => {
     let tmp = tmpSym(lhs.op)
     c.stmt(buf)(c.assign(tmp, asBoxed(emitUpdateValue(q, tmp, scope)).expr))
   } else {
-    let slot = fresh(scope.ctx, "p")
+    let slot = newName(scope.ctx, "p")
     c.declarePtr(buf)("rh_val", slot, emitSlot(stm, scope))
     c.stmt(buf)(c.assign(c.deref(slot), asBoxed(emitUpdateValue(q, c.deref(slot), scope)).expr))
   }
@@ -669,7 +664,7 @@ let emitInitTemp = (stm, scope) => {
   let [id, iter] = stm.arg
   let buf = scope.buf
   let keys = projIter(iter, "projection").map(v => asBoxed(emitVarName(v, scope)).expr)
-  let slot = fresh(scope.ctx, "p")
+  let slot = newName(scope.ctx, "p")
   c.declarePtr(buf)("rh_val", slot, c.call("rh_slot", c.addr(projSym(id)), cKeys(keys)))
   c.if(buf)(c.and(slot, c.call("rh_is_nullish", c.deref(slot))), buf => {
     c.stmt(buf)(c.assign(c.deref(slot), c.call("rh_bool", true)))
@@ -680,15 +675,15 @@ let emitInitTemp = (stm, scope) => {
 // a loop over the keys of src, binding v1 in body; the value goes to a
 // scratch local nothing reads
 let emitKeyLoop = (buf, v1, src, body, inner) => {
-  let it = fresh(body.ctx, "it")
-  let val = fresh(body.ctx, "v")
+  let it = newName(body.ctx, "it")
+  let val = newName(body.ctx, "v")
   let v = cVar(v1)
   kill(body, v)
   body.vars[v1] = bound(v)
   c.block(buf)(buf => {
     c.declareVar(buf)("rh_iter", it, c.call("rh_iter_begin", src))
-    c.declareVar(buf)("rh_val", v)
-    c.declareVar(buf)("rh_val", val)
+    declareLocal(buf, body.vars[v1])
+    declareLocal(buf, value.boxed(val))
     c.while(buf)(c.call("rh_iter_next", c.addr(it), c.addr(v), c.addr(val)), inner)
   })
 }
