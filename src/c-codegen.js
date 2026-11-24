@@ -645,7 +645,9 @@ let emitUpdateStm = (stm, scope) => {
 //   forTempMult    one nested rh_iter loop per var, over proj<id>, then
 //                  rh_get(proj<id>, x1), ...
 //
-// Map keys are strings, so the vars come back as strings, as JS for-in's do.
+// The vars come back as the map keys are stored: array indices as integers,
+// other keys as strings (see map keys in rhyme_rt.h). JS for-in gives strings
+// for both.
 // Constant-folded vars are dropped from the path, as the JS emitter does.
 // Deep vars are stored encoded in JS (rt.encodeTemp); not supported yet.
 
