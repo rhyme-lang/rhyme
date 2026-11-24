@@ -1146,6 +1146,128 @@ static inline rh_val rh_str_index(rh_str s, uint32_t i) {
   return rh_undef;
 }
 
+// ----- random access into borrowed JSON: lazy side indexes -----
+//
+// yyjson finds an array element or an object member by walking from the
+// start: yyjson_arr_get is linear unless the array is flat (scalars only),
+// yyjson_obj_getn always is. A query that looks into the same input
+// container once per row -- cats[row.cat], keys[row.key], a join on a
+// shared index -- would be quadratic.
+//
+// So a large container gets an index the first time it pays off: an array a
+// vector of element pointers, an object a hash table from name to value.
+// Indexes live in a table keyed by the container's address (the document is
+// immutable, so they never go stale) and are built at most once each, from
+// the arena.
+//
+// When to build, so that a single access to a large input does not pay for
+// an index it never uses: a container keeps the linear steps spent on it,
+// and is indexed once they reach its size -- so the walks before the index
+// cost at most what building it does. An array counts i + 1 steps for
+// element i; an object counts its size, a bound for a search that may end
+// anywhere (so it is indexed at its second lookup). Containers of at most
+// RH_JIDX_MIN entries, and flat arrays, are always searched directly.
+//
+// Duplicate names in an object: the index keeps the first, as
+// yyjson_obj_getn finds it.
+
+#define RH_JIDX_MIN 16
+
+typedef struct { const char *name; uint32_t len; unsigned long hash; yyjson_val *val; } rh_jslot;
+
+typedef struct {
+  yyjson_val *c;      // the container
+  size_t work;        // linear steps spent on it so far
+  yyjson_val **elems; // array: element i, once indexed
+  rh_jslot *slots;    // object: open-addressed by name hash, once indexed
+  uint32_t mask;      // object: slot count - 1
+} rh_jidx;
+
+static struct { rh_jidx **tab; uint32_t cap, count; } rh_jidx_tab = {0};
+
+static inline unsigned long rh_hash_ptr(const void *p) {
+  uint64_t h = (uint64_t)(uintptr_t)p;
+  h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+  return (unsigned long)h;
+}
+
+// the index record of container c, created empty on first use
+static inline rh_jidx *rh_jidx_of(yyjson_val *c) {
+  if (2 * (rh_jidx_tab.count + 1) > rh_jidx_tab.cap) {
+    uint32_t cap = rh_jidx_tab.cap ? 2 * rh_jidx_tab.cap : 64;
+    rh_jidx **tab = (rh_jidx **)rh_alloc(cap * sizeof *tab);
+    memset(tab, 0, cap * sizeof *tab);
+    for (uint32_t i = 0; i < rh_jidx_tab.cap; i++) {
+      rh_jidx *x = rh_jidx_tab.tab[i];
+      if (!x) continue;
+      uint32_t j = (uint32_t)rh_hash_ptr(x->c) & (cap - 1);
+      while (tab[j]) j = (j + 1) & (cap - 1);
+      tab[j] = x;
+    }
+    rh_jidx_tab.tab = tab;
+    rh_jidx_tab.cap = cap;
+  }
+  uint32_t mask = rh_jidx_tab.cap - 1, j = (uint32_t)rh_hash_ptr(c) & mask;
+  for (rh_jidx *x; (x = rh_jidx_tab.tab[j]); j = (j + 1) & mask)
+    if (x->c == c) return x;
+  rh_jidx *x = (rh_jidx *)rh_alloc(sizeof *x);
+  memset(x, 0, sizeof *x);
+  x->c = c;
+  rh_jidx_tab.tab[j] = x;
+  rh_jidx_tab.count++;
+  return x;
+}
+
+// element i of a JSON array, or NULL
+static inline yyjson_val *rh_json_arr_at(yyjson_val *a, uint32_t i) {
+  size_t n = yyjson_arr_size(a);
+  if (i >= n) return NULL;
+  if (n <= RH_JIDX_MIN || unsafe_yyjson_arr_is_flat(a)) return yyjson_arr_get(a, i);
+  rh_jidx *x = rh_jidx_of(a);
+  if (!x->elems) {
+    x->work += (size_t)i + 1;
+    if (x->work < n) return yyjson_arr_get(a, i);
+    x->elems = (yyjson_val **)rh_alloc(n * sizeof *x->elems);
+    size_t idx, max;
+    yyjson_val *e;
+    yyjson_arr_foreach(a, idx, max, e) x->elems[idx] = e;
+  }
+  return x->elems[i];
+}
+
+// member `name` of a JSON object, or NULL
+static inline yyjson_val *rh_json_obj_get(yyjson_val *o, const char *name, uint32_t len) {
+  size_t n = yyjson_obj_size(o);
+  if (n <= RH_JIDX_MIN) return yyjson_obj_getn(o, name, len);
+  rh_jidx *x = rh_jidx_of(o);
+  if (!x->slots) {
+    x->work += n;
+    if (x->work < 2 * n) return yyjson_obj_getn(o, name, len);
+    uint32_t cap = 1;
+    while (cap < 2 * n) cap *= 2;
+    x->slots = (rh_jslot *)rh_alloc(cap * sizeof *x->slots);
+    memset(x->slots, 0, cap * sizeof *x->slots);
+    x->mask = cap - 1;
+    yyjson_obj_iter it;
+    yyjson_obj_iter_init(o, &it);
+    for (yyjson_val *k; (k = yyjson_obj_iter_next(&it));) {
+      const char *s = yyjson_get_str(k);
+      uint32_t l = (uint32_t)yyjson_get_len(k);
+      unsigned long h = rh_hash_str(s, l);
+      uint32_t j = (uint32_t)h & x->mask;
+      for (; x->slots[j].name; j = (j + 1) & x->mask)
+        if (x->slots[j].hash == h && x->slots[j].len == l && !memcmp(x->slots[j].name, s, l)) break;
+      if (x->slots[j].name) continue; // a duplicate name: the first one stays
+      x->slots[j] = (rh_jslot){s, l, h, yyjson_obj_iter_get_val(k)};
+    }
+  }
+  unsigned long h = rh_hash_str(name, len);
+  for (uint32_t j = (uint32_t)h & x->mask; x->slots[j].name; j = (j + 1) & x->mask)
+    if (x->slots[j].hash == h && x->slots[j].len == len && !memcmp(x->slots[j].name, name, len))
+      return x->slots[j].val;
+  return NULL;
+}
+
 static inline rh_val rh_get(rh_val obj, rh_val key) {
   if (rh_is_undef(obj) || rh_is_undef(key)) return rh_undef;
   uint32_t i;
@@ -1161,11 +1283,11 @@ static inline rh_val rh_get(rh_val obj, rh_val key) {
       rh_val u = rh_unwrap(key);
       char buf[16];
       rh_str k = u.tag == RH_STR ? rh_val_str(u) : rh_key_name(rh_to_key(u), buf);
-      return rh_jsonv(yyjson_obj_getn(j, k.ptr, k.len));
+      return rh_jsonv(rh_json_obj_get(j, k.ptr, k.len));
     }
     if (yyjson_is_arr(j)) {
       if (!rh_index(key, &i)) return rh_undef;
-      return rh_jsonv(yyjson_arr_get(j, i));
+      return rh_jsonv(rh_json_arr_at(j, i));
     }
     if (yyjson_is_str(j)) obj = rh_unwrap(obj);
   }
