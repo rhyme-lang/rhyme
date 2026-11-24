@@ -8,10 +8,19 @@
 //
 // Fields common to every representation:
 //
-//   repr     which representation (REPR below)
-//   schema   the type checker's annotation of the IR node it came from
-//            ({ type, props }), or undefined. Carried for later
-//            specialization; nothing reads it yet.
+//   repr       which representation (REPR below)
+//   schema     the type checker's annotation of the IR node it came from
+//              ({ type, props }), or undefined. Carried for later
+//              specialization; nothing reads it yet.
+//   deps       the C names expr reads, as a Set: loop bindings, gen<i>,
+//              tmp<i>, proj<id>, and HEAP for anything read through a tmp or
+//              projection. The CSE in c-codegen.js drops a shared value when
+//              one of them may have changed. A value computed from others
+//              reads what they read: unionDeps.
+//   unshared   true if the expression must be evaluated at each use: it
+//              may make a new object ({}, [], mkset, ...), or be computed
+//              from one that does. CSE never shares those -- each use must
+//              get its own object, since either may be stored and mutated.
 //
 // ----- representations -----
 //
@@ -37,7 +46,17 @@ const REPR = {
 
 let value = {}
 
-value.boxed = (expr, schema) => ({ repr: REPR.BOXED, expr, schema })
+const NO_DEPS = new Set()
+
+value.boxed = (expr, { deps = NO_DEPS, unshared = false, schema } = {}) =>
+  ({ repr: REPR.BOXED, expr, schema, deps, unshared })
+
+// the deps of a value computed from the values xs
+let unionDeps = xs => {
+  let s = new Set()
+  for (let x of xs) for (let d of x.deps) s.add(d)
+  return s
+}
 
 let isBoxed = x => x.repr === REPR.BOXED
 
@@ -50,6 +69,12 @@ let unknownRepr = x => {
 // every rh_* runtime call takes its arguments through here, as .expr.
 let asBoxed = x => {
   if (isBoxed(x)) return x
+  return unknownRepr(x)
+}
+
+// The C type of a local holding the value.
+let ctypeOf = x => {
+  if (isBoxed(x)) return "rh_val"
   return unknownRepr(x)
 }
 
@@ -68,4 +93,4 @@ let presentOf = x => {
   return `!(${c})`
 }
 
-module.exports = { REPR, value, isBoxed, asBoxed, guard, presentOf }
+module.exports = { REPR, value, unionDeps, isBoxed, asBoxed, ctypeOf, guard, presentOf }
