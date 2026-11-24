@@ -502,7 +502,8 @@ let emitFor = (stm, scope) => {
 
   if (g1.key == "mkset") {
     let body = childScope(scope)
-    body.vars[v1] = body.gens[i] = bound(v)
+    // v is the source's value itself, so it depends on what the source does
+    body.vars[v1] = body.gens[i] = bound(v, [...depsOf(srcV)])
     c.block(buf)(buf => {
       c.declareVar(buf)("rh_val", v, src)
       c.if(buf)(presentOf(body.vars[v1]), buf => {
@@ -512,8 +513,10 @@ let emitFor = (stm, scope) => {
   } else {
     killWrites(scope, stm.body)
     let body = childScope(scope)
+    // the gen is a value inside the source (gen0 = tmp0[K]): a write to the
+    // source may change it. The key is a string or number: nothing can.
     body.vars[v1] = bound(v)
-    body.gens[i] = bound(gen)
+    body.gens[i] = bound(gen, [...depsOf(srcV)])
     rememberGet(body, srcV, body.vars[v1], body.gens[i])
     let it = fresh(scope.ctx, "it")
     c.block(buf)(buf => {

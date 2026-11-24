@@ -19,9 +19,9 @@
 //   the running sum
 // - writing below a borrowed input object writes into a copy of it; JS
 //   mutates the input in place
-// - non-integral doubles in the printed result use C's %.17g, not JS's
-//   shortest form: 0.1 prints as 0.10000000000000001. Same value when parsed
-//   back; different text.
+// - doubles in the printed result use C's %.17g, not JS's shortest form:
+//   0.1 prints as 0.10000000000000001, 1e20 as 1e+20. Same value when parsed
+//   back (zero, -0 included, prints as 0, as in JS); different text.
 //
 // Values are a tagged union. Data read from an input document is BORROWED from
 // the yyjson document (tag RH_JSON), read into memory once at load, so
@@ -311,6 +311,7 @@ static inline int rh_num_to_str(char *out, size_t cap, double d) {
 // a concatenation -- not output.
 static inline int rh_fmt_double(char *out, size_t cap, double d) {
   if (isnan(d) || isinf(d)) return snprintf(out, cap, "null");
+  if (d == 0) return snprintf(out, cap, "0"); // also -0, as JSON.stringify
   return snprintf(out, cap, "%.17g", d);
 }
 
@@ -1160,18 +1161,22 @@ static inline rh_val rh_str_index(rh_str s, uint32_t i) {
 // immutable, so they never go stale) and are built at most once each, from
 // the arena.
 //
-// When to build, so that a single access to a large input does not pay for
-// an index it never uses: a container keeps the linear steps spent on it,
-// and is indexed once they reach its size -- so the walks before the index
-// cost at most what building it does. An array counts i + 1 steps for
-// element i; an object counts its size, a bound for a search that may end
-// anywhere (so it is indexed at its second lookup). Containers of at most
-// RH_JIDX_MIN entries, and flat arrays, are always searched directly.
+// When to build. An index costs time and memory -- 8 bytes per element, 64
+// to 128 per object member -- that only repeated lookups into the same
+// container repay, and most containers are looked into a few times each:
+// the rows of the input. So a container is searched linearly until the
+// steps spent on it reach RH_JIDX_WORK times its size, counting the
+// position each search actually reached (i + 1 for element i of an array;
+// for an object, how far the search went). A lookup table read once per row
+// gets there quickly; a row read for a few fields never does. Containers of
+// at most RH_JIDX_MIN entries, and flat arrays, are always searched
+// directly and get no record either.
 //
-// Duplicate names in an object: the index keeps the first, as
-// yyjson_obj_getn finds it.
+// Duplicate names in an object: the first counts, as yyjson_obj_getn finds
+// it.
 
-#define RH_JIDX_MIN 16
+#define RH_JIDX_MIN 64
+#define RH_JIDX_WORK 4
 
 typedef struct { const char *name; uint32_t len; unsigned long hash; yyjson_val *val; } rh_jslot;
 
@@ -1226,7 +1231,7 @@ static inline yyjson_val *rh_json_arr_at(yyjson_val *a, uint32_t i) {
   rh_jidx *x = rh_jidx_of(a);
   if (!x->elems) {
     x->work += (size_t)i + 1;
-    if (x->work < n) return yyjson_arr_get(a, i);
+    if (x->work < RH_JIDX_WORK * n) return yyjson_arr_get(a, i);
     x->elems = (yyjson_val **)rh_alloc(n * sizeof *x->elems);
     size_t idx, max;
     yyjson_val *e;
@@ -1235,14 +1240,27 @@ static inline yyjson_val *rh_json_arr_at(yyjson_val *a, uint32_t i) {
   return x->elems[i];
 }
 
+// yyjson_obj_getn's linear search -- the first member named `name`, or
+// NULL -- that also adds to *steps how many members it looked at
+static inline yyjson_val *rh_json_obj_scan(yyjson_val *o, const char *name, uint32_t len, size_t *steps) {
+  yyjson_obj_iter it;
+  yyjson_obj_iter_init(o, &it);
+  for (yyjson_val *k; (k = yyjson_obj_iter_next(&it));) {
+    (*steps)++;
+    if (yyjson_get_len(k) == len && !memcmp(yyjson_get_str(k), name, len))
+      return yyjson_obj_iter_get_val(k);
+  }
+  return NULL;
+}
+
 // member `name` of a JSON object, or NULL
 static inline yyjson_val *rh_json_obj_get(yyjson_val *o, const char *name, uint32_t len) {
   size_t n = yyjson_obj_size(o);
   if (n <= RH_JIDX_MIN) return yyjson_obj_getn(o, name, len);
   rh_jidx *x = rh_jidx_of(o);
   if (!x->slots) {
-    x->work += n;
-    if (x->work < 2 * n) return yyjson_obj_getn(o, name, len);
+    yyjson_val *v = rh_json_obj_scan(o, name, len, &x->work);
+    if (x->work < RH_JIDX_WORK * n) return v;
     uint32_t cap = 1;
     while (cap < 2 * n) cap *= 2;
     x->slots = (rh_jslot *)rh_alloc(cap * sizeof *x->slots);

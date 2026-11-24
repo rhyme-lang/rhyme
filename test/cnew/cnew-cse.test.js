@@ -142,6 +142,19 @@ test("sibling ifs on one filter each declare their gen in their own block", () =
   expect(off).toContain("rh_stateful_sum(*p")
 })
 
+test("a write to a loop's source kills reads through its gen", () => {
+  // for K in tmp0: gen0 is tmp0[K], so gen0.x read, tmp0 written, gen0.x read
+  // again must read twice (the get is tagged as filter 0, as soft mode does)
+  let g = { ...get(ref(0), v("K")), filter: 0 }
+  let x = get(g, k("x"))
+  let code = emit([loop("K", 0, ref(0), [
+    update(1, sum(x, ["K"])),
+    update(0, sum(get(data, v("K")), ["K"])),
+    update(2, sum(x, ["K"])),
+  ])], { extractFilters: true }, [{ fre: [] }, { fre: ["K"] }, { fre: ["K"] }])
+  expect(count(code, `rh_get(gen0, rh_strv("x", 1))`)).toBe(2)
+})
+
 test("reads that do not go through a tmp survive writes", () => {
   let x = get(get(data, v("K")), k("value"))
   let code = emit([loop("K", 0, data, [
