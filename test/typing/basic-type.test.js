@@ -199,10 +199,10 @@ test("nestedGroupAggregateTest", () => {
     // No nothing or errors propogated.
     expect(func.explain2.resultType.props).toStrictEqual([]);
     expectTypeSimilarity(type, {
-        total: types.u8,
+        total: types.u64,
         "*": {
-            total: types.u8,
-            "*": types.u8
+            total: types.u64,
+            "*": types.u64
         }
     });
 })
@@ -271,7 +271,7 @@ test("joinSimpleTest2", () => {
     expect(func.explain2.resultType.props).toStrictEqual([]);
     expectTypeSimilarity(type, {
         "*": {
-            "*": types.u8
+            "*": types.u64
         }
     })
 })
@@ -292,10 +292,10 @@ test("joinWithAggrTest", () => {
     // No nothing or errors propogated.
     expect(func.explain2.resultType.props).toStrictEqual([]);
     expectTypeSimilarity(type, {
-        total: types.u8,
+        total: types.u64,
         "*": {
-            total: types.u8,
-            "*": types.u8
+            total: types.u64,
+            "*": types.u64
         }
     });
 })

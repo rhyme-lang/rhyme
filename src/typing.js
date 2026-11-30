@@ -749,6 +749,17 @@ let generalizeNumber = (type) => {
             return type
     }
 }
+typing.generalizeNumber = generalizeNumber
+
+// The type an accumulator (sum, product) over values of a primitive number
+// type is computed in: the 64-bit type of the same kind -- u64 for unsigned,
+// i64 for signed, f64 for floats -- so that it wraps around only past 64 bits.
+let widenAccumulator = (type) => {
+    if (isSubtype(type, types.u64)) return types.u64
+    if (isSubtype(type, types.i64)) return types.i64
+    return types.f64
+}
+typing.widenAccumulator = widenAccumulator
 
 let joinBranches = (t1, t2) => {
     if (!isUnknown(t1) && !isUnknown(t2) && isNumber(t1) && isNumber(t2))
@@ -1247,10 +1258,10 @@ let _validateIRQuery = (schema, varMap, q) => {
             // Check if each arg is a number.
             if (!accepts(argType, numberType))
                 throw new Error(`Unable to ${q.op} non-number values currently. Got: ${prettyType(argType)}`)
-            // Accumulates in the argument's own type, wrapping around on
-            // overflow (a sum over u8 is u8), as the C backend does. Over only
+            // Accumulates in the 64-bit type of the argument's kind (a sum
+            // over u8 is u64), wrapping around only past 64 bits. Over only
             // missing values it is just its init value, typed like a literal.
-            return {type: isNever(argType) ? types.f64 : generalizeNumber(argType), props: resProps}
+            return {type: isNever(argType) ? types.f64 : widenAccumulator(generalizeNumber(argType)), props: resProps}
         } else if (q.op === "min" || q.op === "max") {
             if (!accepts(argType, numberType))
                 throw new Error(`Unable to ${q.op} non-number values currently. Got: ${prettyType(argType)}`)
@@ -1260,8 +1271,9 @@ let _validateIRQuery = (schema, varMap, q) => {
             return  {type: isNever(argType) ? types.f64 : generalizeNumber(argType), props: resProps}
 
         } else if (q.op === "count") {
-            // As long as the argument is valid, it doesn't matter what type it is.
-            return {type: types.u32, props: resProps}
+            // As long as the argument is valid, it doesn't matter what type it
+            // is. 64 bits, as for the other accumulators.
+            return {type: types.u64, props: resProps}
         } else if (q.op === "all" || q.op === "any") {
             if (!accepts(argType, types.boolean))
                 throw new Error(`Unable to use "${q.op}" operator on non-boolean type. Got: ${prettyType(argType)}`)
@@ -1862,15 +1874,11 @@ let convertAST = (schema, q, dontConvertVar = false) => {
         }
         throw new Error("Pure operation not implemented: " + q.op)
     } else if (q.key == "stateful") {
+        // No conversion of the result: accumulators are 64-bit (see
+        // widenAccumulator), which js numbers stand in for -- exactly up to
+        // 2^53. convert_u64 / convert_i64 would make the result a BigInt,
+        // which neither compares equal to a number nor prints as JSON.
         q.arg = q.arg.map($convertAST)
-        if ((q.op == "sum" || q.op == "product") && !isNever(q.schema.type)) {
-            return {
-                ...q,
-                key: "pure",
-                op: "convert_" + q.schema.type.typeSym,
-                arg: [q],
-            }
-        }
         return q
     } else if (q.key == "prefix") {
         q.arg = q.arg.map($convertAST)

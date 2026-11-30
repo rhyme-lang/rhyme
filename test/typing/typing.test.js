@@ -288,7 +288,7 @@ test("sort-array", () => {
     expect(func({data: [{k: "b", x: 2}, {k: "a", x: 1}]})).toEqual([2, 1])
     let type = func.explain.resultType.type
     expect(typing.isInteger(type.objKey)).toBe(true)
-    expect(type.objValue).toBe(types.u32)
+    expect(type.objValue).toBe(types.u64)
 })
 
 test("generator-maybe-keys", () => {
@@ -376,7 +376,7 @@ test("branch-taken", () => {
     let maybe = "(data.*A.x > 1 & data.*A.x)"
     // a left side that is never missing, or always is, is the only one taken
     expect(typeOf(`first(data.*A.x || "none")`).type).toBe(types.u8)
-    expect(typeOf(`sum(data.*A.nope || data.*A.y)`).type).toBe(types.i8)
+    expect(typeOf(`first(data.*A.nope || data.*A.y)`).type).toBe(types.i8)
     expect(typeOf(`{*A: ${maybe} || data.*A.y}`).type.objValue).toBe(types.i16)
     expect(typing.isOptionalField(typeOf(`{*A: ${maybe} || (data.*A.y > 0 & data.*A.y)}`).type)).toBe(true)
     // likewise for a condition
@@ -477,7 +477,7 @@ test("get-union-non-object", () => {
     expect(typeOf("data.a", P`{data: u8 | boolean | {a: string}}`)).toEqual({type: types.string, props: [props.nothing]})
     // and it has no keys for a variable to range over
     let f = compile(rh`sum(data.*A)`, { schema: P`{data: {*u32: u8} | u8}` })
-    expect(f.explain.resultType).toEqual({type: types.u8, props: []})
+    expect(f.explain.resultType).toEqual({type: types.u64, props: []})
     expect(f({data: [1, 2]})).toBe(3)
     expect(f({data: 5})).toBe(0)
     // there must be an object to look up in
