@@ -10,33 +10,52 @@
 // simple-codegen.js turns into JavaScript. This file is its C counterpart and
 // follows it statement by statement; the JS emitter is the reference.
 //
-// Stage 1 (this file, now): fully boxed. Every Rhyme value is an rh_val, every
-// operation a call into rhyme_rt.h. No type-directed specialization yet.
-// Common subexpressions (gets, refs, pure ops) are computed once per block
-// (see "common subexpressions" below), and each input file is parsed once.
+// Values are typed where the type checker gives them a concrete type, and
+// boxed otherwise (see "typed values" below, and cnew/value.js): a number
+// field of the input is read as a C number and computed with in its C type,
+// a comparison is a C condition, a loop over input JSON walks yyjson with
+// typed keys. Where the type is unknown or mixed -- always, without a schema
+// -- a value is an rh_val and every operation a call into rhyme_rt.h, with
+// JS semantics. Values cross between the two at asBoxed and asType.
+//
+// tmps live where the storage plan of cnew/storage.js puts them: a scalar
+// tmp (no free vars, a typed reducer) is a C local (see "scalar tmps"); the
+// rest are still boxed, rh_vals walked with rh_slot. Common subexpressions
+// (gets, refs, pure ops) are computed once per block (see "common
+// subexpressions" below), and each input file is parsed once.
 //
 // Generic C syntax builders are in cgen/c-emitter.js (shared with the "c"
 // backend), c-new's naming and literals (symbols, string literals, key
 // arrays, indentation) in cnew/utils.js, value representations in
-// cnew/value.js.
+// cnew/value.js, the kinds of types in cnew/types.js.
 //
-// The file is in four parts:
+// The file is in five parts:
 //
 //   state           the c2 IR the statements refer to (filters, assignments)
-//   expressions     emitExpr: IR expression -> C rvalue of type rh_val
+//   typed values    representations chosen from types, conversions
+//   expressions     emitExpr: IR expression -> value (cnew/value.js)
 //   statements      emitStmList: loopgen statement -> C lines
 //   program         emitCodeLowLevelC (assembly), buildBinary (compile + run)
 //
-// Shapes of the generated code (boxed):
+// Shapes of the generated code:
 //
-//   tmp_i[fre...]       rh_val tmp<i> = rh_undef, a slot path walked with rh_slot
-//   loop over g         rh_iter, rh_iter_next binding the key var and gen<i>
-//   filter on bound v   rh_val gen<i> = rh_get(g, v); if (!rh_is_undef(gen<i>))
-//   loadJSON "f"        rh_val in<k>, loaded once at the top of main()
+//   tmp_i[fre...]       rh_val tmp<i> = rh_undef, a slot path walked with rh_slot;
+//                       a scalar tmp: T tmp<i> (+ bool tmp<i>_p), updated inline
+//   loop over g         rh_iter, rh_iter_next binding the key var and gen<i>;
+//                       over typed JSON: rh_jit, the key a C integer or rh_str
+//                       and gen<i> a yyjson_val*
+//   filter on bound v   gen<i> = g[v]; if (<gen<i> present>)
+//   input, loadJSON     yyjson_val *inp_j / in<k>_j and rh_val inp / in<k>,
+//                       parsed once at the top of main()
 
 const build = require("./cgen/build")
 const { pretty } = require("./prettyprint")
-const { value, unionDeps, asBoxed, ctypeOf, presentOf } = require("./cnew/value")
+const { REPR, value, unionDeps, asBoxed, cDeclType, presentOf, cConst } = require("./cnew/value")
+const { cTypes, cTypeOf, isNumberType, isIntegerType, boxClass, unboxedType, mayBeMissing } = require("./cnew/types")
+const { planStorage } = require("./cnew/storage")
+// helpers shared with the js emitter. Required lazily: simple-codegen.js
+// requires rhyme.js, which requires simple-eval.js, which requires this file.
+let shared = () => require("./simple-codegen")
 const { c } = require("./cgen/c-emitter")
 const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
 
@@ -47,6 +66,7 @@ let settings
 let filters
 let assignments
 
+let storage // the storage plan of cnew/storage.js, per tmp
 let usesInput // set by emitInput: main() then parses inp from argv[1]
 let inputFiles // loadJSON path -> its local in main(), loaded once at the top
 
@@ -54,6 +74,7 @@ let setState = ir => {
   settings = ir.settings
   filters = ir.filters
   assignments = ir.assignments
+  storage = ir.storage ?? planStorage(ir)
   usesInput = false
   inputFiles = new Map()
 }
@@ -89,7 +110,7 @@ let newName = (ctx, prefix) => prefix + (ctx.names++)
 
 // declare the C local a value lives in: `<type> <x.expr>[ = init];`, the
 // type from the value's representation
-let declareLocal = (buf, x, init) => c.declareVar(buf)(ctypeOf(x), x.expr, init)
+let declareLocal = (buf, x, init) => c.declareVar(buf)(cDeclType(x), x.expr, init)
 
 // A scope mirrors emitStmListLowLevel's, with the C side of each binding:
 //   buf    the line buffer being written
@@ -104,19 +125,26 @@ let childScope = scope => ({
 })
 
 
-// ----- common subexpressions -----
+// ----- locals and common subexpressions -----
 //
-// Local value numbering over the C blocks. The first time an expression is
-// emitted in a block it is declared as a local, rh_val e<n> = <text>;, at
-// that point, and later emissions of the same text in that block or any block
-// nested in it read e<n>. The key is the C text itself: arguments are already
-// replaced by their locals, so it is short, and it identifies equal
-// expressions whatever IR nodes they came from (a genref's fallback, a soft
-// get, a filter's generator).
+// Every step of a computation is a local. An expression's operands are
+// leaves -- names (loop bindings, gen<i>, tmp<i>, earlier locals) and
+// constants -- and each operation on them (a get, a typed read, a cast,
+// arithmetic, a comparison, an rh_* call) is declared as a local of its own,
+// T e<n> = <op>; (bind). So an emitted value is always a leaf, and can be
+// tested for presence or used twice without evaluating anything twice.
 //
-// Nothing moves: a local is computed where the expression was computed
-// before, so conditional evaluation (init's ??=) is unchanged. A block's
-// entries die with it, as its C locals do.
+// Common subexpressions are local value numbering over the C blocks: before
+// declaring a step, bind looks its text up in the block's table, and in the
+// tables of the blocks around it, and reads that local instead. The key is the
+// C text itself: the operands are leaves, so it is short, and it identifies
+// equal steps whatever IR nodes they came from (a genref's fallback, a soft
+// get, a filter's generator). settings.cse = false turns the reuse off, not
+// the locals.
+//
+// Nothing moves: a step is computed where it is emitted, so conditional
+// evaluation (init's ??=) is unchanged. A block's entries die with it, as
+// its C locals do.
 //
 // Every value carries deps, the C names its text reads. An entry is dropped
 // (kill) when one of them may have changed:
@@ -130,24 +158,22 @@ let childScope = scope => ({
 //              shares with e0's source -- in JS too).
 //   a binding  a loop var or gen<i> declared again (shadowing), defensively
 // A loop kills, on entry, whatever its body's writes would: an entry made
-// before the loop would be stale from the second iteration on.
-//
-// Loopgen reads a tmp only after the nest that builds it, so in practice the
-// per-tmp kills find nothing to drop; they guard that invariant, which is not
-// checked anywhere, rather than enforce it.
+// before the loop would be stale from the second iteration on. Under
+// opt-loopgen a tmp is also read in the nest that writes it, after the write,
+// which the per-tmp kills handle.
 //
 // Not shared: values that may be a new object made by this evaluation ({}
 // and [] constants, mkset, mkTuple, flatten, singleton) or computed from one
-// -- the `unshared` flag of cnew/value.js: two uses must get two objects,
-// since either may be stored and then mutated. Bare names and
-// constants are not worth a local.
-//
-// settings.cse = false turns it off (for comparisons).
+// -- the `unshared` flag of cnew/value.js. Each use gets a local of its own:
+// two uses must get two objects, since either may be stored and mutated.
 
 const HEAP = "$heap"
 
-// a value read from a C name: a loop binding, gen<i>, tmp<i>, proj<id>
-let bound = (name, deps = []) => value.boxed(name, { deps: new Set([name, ...deps]) })
+// a value read from a C name: a loop binding or gen<i>, which is there (a
+// loop binds only present entries), or a tmp or projection root, which may
+// not be (a tmp with no free vars that nothing wrote is rh_undef)
+let bound = (name, deps = []) => value.boxed(name, { deps: new Set([name, ...deps]), maybeMissing: false })
+let root = (name, deps = []) => value.boxed(name, { deps: new Set([name, ...deps]) })
 
 let newLayer = parent => ({ entries: new Map(), parent })
 
@@ -162,27 +188,56 @@ let kill = (scope, name) => {
 
 let cseOn = () => settings.cse !== false
 
-// f(args...) as a value, shared through the block's table
-let shareCall = (scope, f, args) => {
-  let text = c.call(f, ...args.map(x => asBoxed(x).expr))
-  let deps = unionDeps(args)
-  if (args.some(x => x.unshared)) return value.boxed(text, { deps, unshared: true })
-  if (!cseOn()) return value.boxed(text, { deps })
-  let hit = lookup(scope.cse, text)
-  if (hit) return hit
-  let x = value.boxed(newName(scope.ctx, "e"), { deps })
-  declareLocal(scope.buf, x, text)
-  scope.cse.entries.set(text, x)
-  return x
+// The key of a value in the table: its C text, with the representation and
+// presence it is read with.
+let cseKey = x => `${x.repr}${x.type ? ":" + x.type : ""}|${x.expr}|${x.present ?? ""}`
+
+// Bind x to a new local e<n> -- and, for a scalar that may be missing, its
+// presence to e<n>_p -- declared at this point in the block.
+// A scalar whose value is a literal (a comparison's `true`) binds only its
+// presence.
+let bindLocal = (scope, x) => {
+  let name = newName(scope.ctx, "e")
+  let literal = x.repr == REPR.SCALAR && /^(true|false|-?[0-9][\w.]*)$/.test(x.expr)
+  if (!literal) c.declareVar(scope.buf)(cDeclType(x), name, x.expr)
+  let present = x.present
+  if (x.repr == REPR.SCALAR && present != null) {
+    let p = literal ? name : name + "_p"
+    c.declareVar(scope.buf)("bool", p, present)
+    present = p
+  }
+  return { ...x, expr: literal ? x.expr : name, present, constant: undefined }
 }
 
-// record that gen = rh_get(src, key) in this block, so a get of the same
-// text reuses the gen (a raw get re-evaluating a filter, hard mode)
-// (with src's deps: over a tmp, a write to it must kill the entry)
+let isName = s => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s)
+
+// a value that is not a step: a name (with its presence a name) or a constant
+let isLeaf = x => x.constant !== undefined || (isName(x.expr) && (x.present == null || isName(x.present)))
+
+// x as a leaf: itself if it is one; otherwise the local of a step with the
+// same text in this block or one around it, or a new local
+let bind = (scope, x) => {
+  if (isLeaf(x)) return x
+  let shared = cseOn() && !x.unshared
+  let key = cseKey(x)
+  let hit = shared && lookup(scope.cse, key)
+  if (hit) return hit
+  let y = bindLocal(scope, x)
+  if (shared) scope.cse.entries.set(key, y)
+  return y
+}
+
+// f(args...) as a boxed step
+let boxedCall = (scope, f, args) =>
+  bind(scope, value.boxed(c.call(f, ...args.map(x => asBoxed(x).expr)),
+    { deps: unionDeps(args), unshared: args.some(x => x.unshared) }))
+
+// record that gen = src[key] in this block, so a get of the same value reuses
+// the gen (a raw get re-evaluating a filter, hard mode) (with src's deps:
+// over a tmp, a write to it must kill the entry)
 let rememberGet = (scope, src, key, gen) => {
   if (!cseOn() || src.unshared) return
-  let text = c.call("rh_get", asBoxed(src).expr, asBoxed(key).expr)
-  scope.cse.entries.set(text, { ...gen, deps: unionDeps([gen, src, key]) })
+  scope.cse.entries.set(cseKey(getValue(src, key)), { ...gen, deps: unionDeps([gen, src, key]) })
 }
 
 // the deps a statement's writes invalidate, recursively through its body
@@ -193,7 +248,7 @@ let killsOf = stm => {
     case "init": case "update": {
       let [lhs, q] = stm.arg
       // an object update that may mutate a map another tmp also reaches
-      let alias = q.key == "update" && !isFresh(q.arg[0]) &&
+      let alias = q.key == "update" && !shared().isFresh(q.arg[0]) &&
         (q.mode == "inplace" || q.arg[1].vars.length > 1)
       return [alias ? HEAP : tmpSym(lhs.op)]
     }
@@ -206,42 +261,324 @@ let killsOf = stm => {
 let killWrites = (scope, stms) => { for (let d of stms.flatMap(killsOf)) kill(scope, d) }
 
 
+// ----- typed values -----
+//
+// Where the type checker gives a value a concrete type, it is read and
+// computed as that type (cnew/types.js unboxedType; representations in
+// cnew/value.js):
+//
+//   number, boolean    scalar: a C value of its C type, plus a presence
+//                      condition if it may be missing
+//   string             str: an rh_str
+//   comparison         the boolean true, present where the test holds
+//   input container    json: a yyjson_val*
+//
+// Operations use C's own operators in the C types, as the old "c" backend
+// does; overflow is not handled. Typed reads of input check the type and
+// abort on a mismatch (rh_j_<type>, the schema is a contract).
+//
+// An operation is typed when its arguments convert to its type (asType);
+// otherwise it is the boxed rh_pure_<op>, with JS semantics, as without a
+// schema. settings.unbox = false keeps every value boxed.
+
+let unboxOn = () => settings.unbox !== false
+
+// the Rhyme type an IR node's value is computed as (cnew/types.js
+// unboxedType), or null: boxed
+let unboxedTypeOf = q => unboxOn() ? unboxedType(q.schema) : null
+
+// the same for an emitted value: its own type if typed, else its node's
+let typeOfValue = x => {
+  switch (x.repr) {
+    case REPR.SCALAR: return x.type
+    case REPR.STR: return "string"
+    default: return unboxOn() ? unboxedType(x.schema) : null
+  }
+}
+
+// C conjunction of conditions, skipping null and "true"; null if none
+let andConds = (...cs) => {
+  let xs = cs.filter(x => x != null && x != "true")
+  if (xs.length == 0) return null
+  return xs.length == 1 ? xs[0] : xs.map(x => `(${x})`).join(" && ")
+}
+
+// can a value of scalar type `from` become a scalar of type t? booleans only
+// to booleans, numbers to numbers
+let scalarCompatible = (from, t) => from in cTypes && (from == "boolean") == (t == "boolean")
+
+// x (a leaf) as a scalar of Rhyme type t, or null if it does not convert: a
+// scalar is cast (integer to float, integer to integer -- wrapping as C
+// does), a json leaf is read as its type (aborting if it is not one), a boxed
+// value unboxed. Each of these is a step, bound to a local.
+let asScalar = (scope, x, t) => {
+  let ct = cTypeOf(t)
+  let deps = x.deps
+  switch (x.repr) {
+    case REPR.SCALAR: {
+      if (x.type == t) return x
+      if (!scalarCompatible(x.type, t)) return null
+      if (isIntegerType(t) && !isIntegerType(x.type)) return null // a float to an integer: only by convert
+      // a constant is written as a literal of t; anything else cast
+      let lit = x.constant !== undefined && cNumLit(x.constant, t)
+      if (lit) return value.scalar(lit, t, { constant: x.constant, deps })
+      return bind(scope, value.scalar(`(${ct})${x.expr}`, t, { present: x.present, deps }))
+    }
+    case REPR.JSON: {
+      let from = typeOfValue(x)
+      if (!scalarCompatible(from, t)) return null
+      let read = c.call(`rh_j_${from}`, x.expr, x.maybeMissing ? "false" : "true")
+      let y = bind(scope, value.scalar(read, from, { present: x.maybeMissing ? `${x.expr} != NULL` : null, deps }))
+      return from == t ? y : asScalar(scope, y, t)
+    }
+    case REPR.BOXED: {
+      if (!scalarCompatible(typeOfValue(x), t)) return null
+      return bind(scope, value.scalar(`(${ct})rh_unbox_${boxClass(t)}(${x.expr})`, t,
+        { present: x.maybeMissing ? `!rh_is_undef(${x.expr})` : null, deps }))
+    }
+    default: return null
+  }
+}
+
+// x (a leaf) as a str, or null; a read or unboxing is a bound step
+let asStr = (scope, x) => {
+  if (typeOfValue(x) != "string") return null
+  switch (x.repr) {
+    case REPR.STR: return x
+    case REPR.JSON:
+      return bind(scope, value.str(c.call("rh_j_str", x.expr, x.maybeMissing ? "false" : "true"),
+        { deps: x.deps, maybeMissing: x.maybeMissing }))
+    case REPR.BOXED:
+      return bind(scope, value.str(c.call("rh_unbox_str", x.expr), { deps: x.deps, maybeMissing: x.maybeMissing }))
+    default: return null
+  }
+}
+
+// x as a value of Rhyme type `type` (an unboxedType result), or null if it does not convert
+let asType = (scope, x, type) => {
+  if (type in cTypes) return asScalar(scope, x, type)
+  if (type == "string") return asStr(scope, x)
+  if (type == "object") return x.repr == REPR.JSON ? x : null
+  return null
+}
+
+// x, made missing where cond does not hold. x's schema no longer describes
+// it (it may say "never missing"), so the result takes its node's, from
+// emitExpr.
+let withPresence = (x, cond) => {
+  if (cond == null || cond == "true") return x
+  let opts = { deps: x.deps, unshared: x.unshared }
+  switch (x.repr) {
+    case REPR.SCALAR: return value.scalar(x.expr, x.type, { ...opts, present: andConds(cond, x.present) })
+    case REPR.STR: return value.str(`((${cond}) ? ${x.expr} : rh_no_str)`, opts)
+    case REPR.JSON: return value.json(`((${cond}) ? ${x.expr} : NULL)`, opts)
+    default: return value.boxed(`((${cond}) ? ${asBoxed(x).expr} : rh_undef)`, opts)
+  }
+}
+
+// A key of a get, typed if it can be: a json leaf is read as its type.
+let typedKey = (scope, key) => {
+  if (key.repr != REPR.JSON) return key
+  let type = typeOfValue(key)
+  if (type == "string") return asStr(scope, key) ?? key
+  if (isIntegerType(type)) return asScalar(scope, key, type) ?? key
+  return key
+}
+
+// src[key] as a step, not yet bound: on json with a string or integer key a
+// yyjson_val* (rh_jget, rh_jat), otherwise rh_get on boxed values.
+let getValue = (src, key) => {
+  let opts = { deps: unionDeps([src, key]), unshared: src.unshared }
+  if (unboxOn() && src.repr == REPR.JSON) {
+    if (key.repr == REPR.STR) {
+      if (key.constant !== undefined) {
+        let { lit, len } = cStr(key.constant)
+        return value.json(c.call("rh_jget", src.expr, lit, len), opts)
+      }
+      return value.json(c.call("rh_jget_s", src.expr, key.expr), opts)
+    }
+    if (key.repr == REPR.SCALAR && isIntegerType(key.type)) {
+      let get = c.call("rh_jat", src.expr, `(int64_t)(${key.expr})`)
+      if (key.present != null) get = `((${key.present}) ? ${get} : NULL)`
+      return value.json(get, opts)
+    }
+  }
+  return value.boxed(c.call("rh_get", asBoxed(src).expr, asBoxed(key).expr), opts)
+}
+
+// Typed arithmetic with C's own operators, as the old "c" backend does, on
+// scalars a and b of the operation's type t: an operand of another type is
+// cast to t first (asScalar), since C's usual conversions differ from
+// typing's (u32 + i16 is i64 to typing; in C the i16 becomes unsigned, and
+// 10 + -300 is 4294967006). Overflow is not handled.
+//
+// fdiv is / on floats (typing makes it f64); div truncates floats (it is
+// Math.trunc of the quotient) and is C's / on integers; mod is C's % on
+// integers and fmod on floats.
+let arithText = (op, t, a, b) => {
+  let infix = { plus: "+", minus: "-", times: "*" }[op]
+  if (infix) return `(${a.expr} ${infix} ${b.expr})`
+  let float = !isIntegerType(t)
+  if (op == "fdiv") return float ? `(${a.expr} / ${b.expr})` : null
+  if (op == "div") return float ? `trunc(${a.expr} / ${b.expr})` : `(${a.expr} / ${b.expr})`
+  if (op == "mod") return float ? `fmod(${a.expr}, ${b.expr})` : `(${a.expr} % ${b.expr})`
+  return null
+}
+
+const cmpOps = {
+  equal: "==", notEqual: "!=",
+  lessThan: "<", lessThanOrEqual: "<=", greaterThan: ">", greaterThanOrEqual: ">=",
+}
+
+// The type two integers of different signedness compare in, or null if C's
+// own comparison is right: in C, -1 < 10u is false. A u64 against a signed
+// integer has no common integer type and compares as f64.
+let cmpType = (s, t) => {
+  if (!isIntegerType(s) || !isIntegerType(t) || (s[0] == "u") == (t[0] == "u")) return null
+  return s == "u64" || t == "u64" ? "f64" : "i64"
+}
+
+// a comparison's value: true where the test holds, missing elsewhere
+let comparison = (test, deps) => value.scalar("true", "boolean", { present: test, deps })
+
+// a comparison, or null: numbers with C's operators (mixed
+// signedness in a common type, see cmpType), booleans,
+// strings as JS compares them (rh_str_cmp, by UTF-16 code units)
+let typedCompare = (scope, op, a, b) => {
+  let [ta, tb] = [typeOfValue(a), typeOfValue(b)]
+  let cop = cmpOps[op]
+  let deps = unionDeps([a, b])
+  if ((isNumberType(ta) && isNumberType(tb)) || (ta == "boolean" && tb == "boolean")) {
+    let t = ta == "boolean" ? null : cmpType(ta, tb)
+    let [x, y] = [asScalar(scope, a, t ?? ta), asScalar(scope, b, t ?? tb)]
+    if (!x || !y) return null
+    return comparison(andConds(x.present, y.present, `${x.expr} ${cop} ${y.expr}`), deps)
+  }
+  if (ta == "string" && tb == "string") {
+    let [x, y] = [asStr(scope, a), asStr(scope, b)]
+    if (!x || !y) return null
+    let test = op == "equal" ? `rh_str_eq(${x.expr}, ${y.expr})`
+      : op == "notEqual" ? `!rh_str_eq(${x.expr}, ${y.expr})`
+      : `rh_str_cmp(${x.expr}, ${y.expr}) ${cop} 0`
+    return comparison(andConds(presentOf(x), presentOf(y), test), deps)
+  }
+  return null
+}
+
+// The value of a if cond holds, else of b -- a and b in one
+// representation, that of Rhyme type `type`. aGuarded: cond is a's own
+// presence (orElse), so a is present whenever it is taken.
+let typedChoice = (scope, type, cond, a, b, aGuarded = false) => {
+  let [x, y] = [asType(scope, a, type), asType(scope, b, type)]
+  if (!x || !y || x.repr != y.repr) return null
+  let deps = unionDeps([a, b])
+  let pick = `((${cond}) ? ${x.expr} : ${y.expr})`
+  if (x.repr == REPR.SCALAR) {
+    if (x.type != y.type) return null
+    let [px, py] = [aGuarded ? null : x.present, y.present]
+    let present = px == null && py == null ? null
+      : px == null ? `(${cond}) || (${py})`
+      : py == null ? `!(${cond}) || (${px})`
+      : `(${cond}) ? (${px}) : (${py})`
+    return value.scalar(pick, x.type, { present, deps })
+  }
+  // missing if the branch taken may be; the schema is the choice's node's,
+  // from emitExpr, not a branch's
+  return { ...x, expr: pick, deps, constant: undefined, schema: undefined,
+    maybeMissing: (!aGuarded && x.maybeMissing) || y.maybeMissing }
+}
+
+// convert_<t> on a typed number or boolean: a C cast, as in the old "c"
+// backend
+let typedConvert = (scope, t, x) => {
+  let from = typeOfValue(x)
+  if (!(from in cTypes) || !isNumberType(t)) return null
+  let y = asScalar(scope, x, from)
+  if (!y) return null
+  if (from == t) return y
+  return value.scalar(`(${cTypeOf(t)})${y.expr}`, t, { present: y.present, deps: y.deps })
+}
+
+// A pure op on typed values (leaves), as a step, or null to compute it boxed.
+let typedPure = (q, xs, scope) => {
+  let op = q.op
+  let type = unboxedTypeOf(q)
+  if (op in { plus: 1, minus: 1, times: 1, fdiv: 1, div: 1, mod: 1 }) {
+    if (!isNumberType(type)) return null
+    let [a, b] = xs.map(x => asScalar(scope, x, type))
+    if (!a || !b) return null
+    let text = arithText(op, type, a, b)
+    if (!text) return null
+    return value.scalar(text, type, { present: andConds(a.present, b.present), deps: unionDeps(xs) })
+  }
+  if (op in cmpOps) return typedCompare(scope, op, xs[0], xs[1])
+  // the rest are typed only if some argument is: all boxed stays rh_pure_<op>
+  if (xs.every(x => x.repr == REPR.BOXED)) return null
+  if (op == "and" || op == "andAlso") return withPresence(xs[1], presentOf(xs[0]))
+  if (op == "orElse") {
+    if (!xs[0].maybeMissing) return xs[0]
+    return typedChoice(scope, type, presentOf(xs[0]), xs[0], xs[1], true)
+  }
+  if (op == "ifElse") return typedChoice(scope, type, presentOf(xs[0]), xs[1], xs[2])
+  if (op == "concat") {
+    let [a, b] = xs.map(x => asStr(scope, x))
+    if (!a || !b) return null
+    return value.str(c.call("rh_str_concat", a.expr, b.expr), { deps: unionDeps(xs) })
+  }
+  if (op.startsWith("convert_")) return typedConvert(scope, op.slice("convert_".length), xs[0])
+  return null
+}
+
+
 // ----- expressions -----
 //
 // emitExpr(q, scope) returns a value (cnew/value.js), annotated with
-// q.schema. Every emitter below currently produces a boxed one.
-// emitBoxed(q, scope) is the common shorthand for it as a boxed value;
-// take .expr for its rh_val text.
+// q.schema: typed where the type allows (see typed values), boxed otherwise.
+// It is always a leaf: each emitter below returns its step, and emitExpr
+// binds it (see locals and common subexpressions). emitBoxed(q, scope) is the
+// common shorthand for it as a boxed value; take .expr for its rh_val text.
 
-// The rh_val text of a constant. number -> rh_i64 for safe integers, rh_f64
-// otherwise; string -> rh_strv; {} and [] -> a new map / array. A non-empty
-// object or array literal is an error, as in quoteConst.
-let cConst = k => {
-  if (k === undefined) return "rh_undef"
-  if (k === null) return "rh_null"
-  if (typeof k == "boolean") return c.call("rh_bool", k)
-  if (typeof k == "number") {
-    if (Number.isSafeInteger(k)) return c.call("rh_i64", k)
-    if (Number.isNaN(k)) return c.call("rh_f64", "NAN")
-    if (!Number.isFinite(k)) return c.call("rh_f64", k > 0 ? "INFINITY" : "-INFINITY")
-    return c.call("rh_f64", k)
+// The C literal of number n as Rhyme type t, or null if t cannot hold it
+// exactly as written. Plain where C's own literal converts implicitly: an
+// integer as written (64-bit types through INT64_C / UINT64_C), a float with
+// a point or exponent, an f32 suffixed f.
+let cNumLit = (n, t) => {
+  if (!Number.isFinite(n)) return null
+  if (isIntegerType(t)) {
+    if (!Number.isSafeInteger(n)) return null
+    if (t == "u64") return `UINT64_C(${n})`
+    if (t == "i64") return `INT64_C(${n})`
+    return String(n)
   }
-  if (typeof k == "string") {
-    let { lit, len } = cStr(k)
-    return c.call("rh_strv", lit, len)
-  }
-  if (k instanceof Array && k.length == 0) return c.call("rh_arrv", c.call("rh_arr_new"))
-  if (typeof k == "object" && Object.keys(k).length == 0) return c.call("rh_mapv", c.call("rh_map_new"))
-  throw new Error("c-new: unsupported constant " + JSON.stringify(k))
+  let s = Object.is(n, -0) ? "-0.0" : String(n)
+  if (!/[.e]/.test(s)) s += ".0"
+  return t == "f32" ? s + "f" : s
 }
 
-// {} and [] make a new object at each evaluation
-let emitConst = (q, scope) => value.boxed(cConst(q.op), { unshared: typeof q.op == "object" && q.op !== null })
+// A constant: typed if its type is (a number, boolean or string, rendered
+// where it is used: see `constant` in cnew/value.js); {} and [] make a new
+// object at each evaluation.
+let emitConst = (q, scope) => {
+  let type = unboxedTypeOf(q)
+  if (isNumberType(type) && typeof q.op == "number") {
+    let lit = cNumLit(q.op, type)
+    if (lit) return value.scalar(lit, type, { constant: q.op })
+  }
+  if (type == "boolean" && typeof q.op == "boolean") return value.scalar(String(q.op), "boolean", { constant: q.op })
+  if (type == "string" && typeof q.op == "string") {
+    let { lit, len } = cStr(q.op)
+    return value.str(c.call("rh_str_lit", lit, len), { constant: q.op })
+  }
+  // boxed: a constant too, a leaf, unless it is {} or [] -- a new object at
+  // each evaluation
+  let fresh = typeof q.op == "object" && q.op !== null
+  return value.boxed(cConst(q.op), fresh ? { unshared: true } : { constant: q.op })
+}
 
 // The constant a var is folded to, or undefined. Same truthiness test as
 // quoteVar and emitStmListLowLevel, so a var is folded here exactly when the
 // loop that would bind it is skipped.
-let foldedConst = s => settings.constantFold ? resolveConstForVar(s) : undefined
+let foldedConst = s => settings.constantFold ? shared().constForVar(filters, s) : undefined
 
 // var: the value the enclosing loop bound it to (see emitFor), or its folded
 // constant
@@ -259,18 +596,20 @@ let emitVar = (q, scope) => emitVarName(q.op, scope)
 // by the vars it depends on; constant-folded vars are dropped, as initTemp
 // drops them
 let emitDomref = (q, scope) => {
-  let e = bound(projSym(q.op), [HEAP])
+  let e = root(projSym(q.op), [HEAP])
   for (let v of projIter(q.arg.map(x => x.op), "domain"))
-    e = shareCall(scope, "rh_get", [e, emitVarName(v, scope)])
+    e = boxedCall(scope, "rh_get", [e, emitVarName(v, scope)])
   return e
 }
 
 // ref: tmp<i> indexed by the assignment's free vars, as rh_get chains:
 //   tmp1[K1]  ->  rh_get(tmp1, K1)
+// A scalar tmp (see scalar tmps) is its local.
 let emitRef = (q, scope) => {
-  let e = bound(tmpSym(q.op), [HEAP])
+  if (isScalarTmp(q.op)) return scalarTmpValue(q.op)
+  let e = root(tmpSym(q.op), [HEAP])
   for (let v of assignments[q.op].fre)
-    e = shareCall(scope, "rh_get", [e, emitVarName(v, scope)])
+    e = boxedCall(scope, "rh_get", [e, emitVarName(v, scope)])
   return e
 }
 
@@ -282,7 +621,9 @@ let emitGet = (q, scope) => {
     return scope.gens[q.filter]
   let [e1, e2] = q.arg
   if (e2.key == "var" && isDeepVarStr(e2.op)) todo("deep get", q)
-  return shareCall(scope, "rh_get", [emitExpr(e1, scope), emitExpr(e2, scope)])
+  let src = emitExpr(e1, scope)
+  let key = typedKey(scope, emitExpr(e2, scope))
+  return getValue(src, key)
 }
 
 // genref: hard mode (extractFiltersHard), where extract3 replaces a filter's
@@ -328,7 +669,8 @@ let emitPure = (q, scope) => {
   if (arity != -1 && xs.length != arity)
     throw new Error(`c-new: ${q.op} expects ${arity} arguments -- ` + pretty(q))
   if (unsharedPureOps[q.op]) return unsharedCall(f, arity == -1 ? [xs.length] : [], xs)
-  return shareCall(scope, f, xs)
+  let typed = typedPure(q, xs, scope)
+  return typed ?? value.boxed(c.call(f, ...xs.map(x => asBoxed(x).expr)), { deps: unionDeps(xs) })
 }
 
 // a call making a new object: never shared
@@ -355,18 +697,34 @@ let emitLoadInput = (q, scope) => {
   let [e1] = q.arg
   if (e1.key != "const" || typeof e1.op != "string") todo("non-constant filename", q)
   if (!inputFiles.has(e1.op)) inputFiles.set(e1.op, "in" + inputFiles.size)
-  return value.boxed(inputFiles.get(e1.op))
+  return documentRoot(q, inputFiles.get(e1.op), scope)
 }
 
 // input: the query's argument, parsed once from argv[1] at the top of main()
 let emitInput = (q, scope) => {
   usesInput = true
-  return value.boxed("inp")
+  return documentRoot(q, "inp", scope)
 }
 
+// The root of a parsed document, whose locals main() declares as both
+// yyjson_val *<name>_j and rh_val <name>: typed by its type -- a container
+// as json, a leaf read as its type -- or boxed.
+let documentRoot = (q, name, scope) => {
+  let type = unboxedTypeOf(q)
+  let j = value.json(name + "_j", { schema: q.schema, maybeMissing: mayBeMissing(q.schema) })
+  return (type && asType(scope, j, type)) || value.boxed(name)
+}
+
+// Annotates the value with its node's schema (unless it has its own), and
+// binds it: the result is a leaf. A boxed or json value -- missing in-band --
+// is not maybeMissing where its type is concrete and the schema promises it
+// is there: then no presence test is emitted for it, and a typed read of it
+// requires it. For an untyped value the schema vouches for nothing.
 let emitExpr = (q, scope) => {
   let x = emitExpr1(q, scope)
-  return { ...x, schema: x.schema ?? q.schema }
+  let schema = x.schema ?? q.schema
+  let narrow = (x.repr == REPR.BOXED || x.repr == REPR.JSON) && unboxedType(schema) != null
+  return bind(scope, { ...x, schema, maybeMissing: x.maybeMissing && (!narrow || mayBeMissing(schema)) })
 }
 
 let emitBoxed = (q, scope) => asBoxed(emitExpr(q, scope))
@@ -394,24 +752,6 @@ let emitExpr1 = (q, scope) => {
   }
 }
 
-// The constant a var is bound to, when every filter for it is mkset(const).
-// A copy of simple-codegen.js's helper, over this file's filters.
-let resolveConstForVar = s => {
-  let c
-  for (let f of filters) {
-    let v1 = f.arg[1].op
-    let g1 = f.arg[0]
-    if (v1 == s && g1.key == "mkset" && g1.arg[0].key == "const") {
-      if (c === undefined)
-        c = g1.arg[0].op
-      else
-        return undefined
-    }
-  }
-  return c
-}
-
-
 // ----- statement payloads -----
 
 // reducers with an rh_stateful_<op> in rhyme_rt.h
@@ -420,10 +760,6 @@ let statefulOps = {
   first: true, last: true, single: true, any: true, all: true, array: true,
   mkset: true,
 }
-
-// does the expression produce a value not aliased with any mutable one?
-// (simple-codegen.js isFresh, minus udfs)
-let isFresh = q => q.key == "const"
 
 let checkStateful = q => {
   if (!statefulOps[q.op]) todo("stateful op " + q.op, q)
@@ -443,7 +779,7 @@ let emitInitValue = (q, scope) => {
     // the copy matters: the same e0 seeds this slot for every value of the
     // keys outside its own path, and they must not share one map
     let e0 = emitBoxed(q.arg[0], scope).expr
-    return value.boxed(q.mode == "inplace" || isFresh(q.arg[0]) ? e0 : c.call("rh_update_init", e0))
+    return value.boxed(q.mode == "inplace" || shared().isFresh(q.arg[0]) ? e0 : c.call("rh_update_init", e0))
   }
   throw new Error("c-new: unexpected init " + pretty(q))
 }
@@ -463,6 +799,120 @@ let emitUpdateValue = (q, cur, scope) => {
 }
 
 
+// ----- scalar tmps -----
+//
+// A tmp with no free vars that the storage plan (cnew/storage.js) makes a
+// scalar is a C local of its value's type, updated by an inline reducer:
+//
+//   T tmp<i>          the state: a number or boolean, or an rh_str
+//   bool tmp<i>_p     its presence, for a reducer that can be empty -- one
+//                     with no init (first, last, single, any, maybe mode) --
+//                     and for all. An rh_str is missing as NULL instead.
+//
+// The reducers of rt.stateful, in the state's type:
+//
+//   sum, product, count   start at 0 / 1 / 0 and skip missing values (and,
+//                         as js, NaN in a float sum or product)
+//   min, max              start at the type's limit (+-INFINITY for floats),
+//                         and take a value unless the state is <= / >= it,
+//                         as js (so a NaN value is taken)
+//   first, any            keep the first value present; last, single the last
+//   all                   true, until a value is missing
+//
+// Overflow is not handled, as elsewhere in typed code.
+
+let isScalarTmp = i => storage[i].storage == "scalar"
+
+// does the state of tmp i need a presence flag?
+let hasFlag = i => storage[i].value != "string" && (!shared().initRequired(assignments[i]) || assignments[i].op == "all")
+
+// the state of a scalar tmp, as a value
+let scalarTmpValue = i => {
+  let s = tmpSym(i)
+  let opts = { deps: new Set([s]) }
+  if (storage[i].value == "string") return value.str(s, opts)
+  return value.scalar(s, storage[i].value, { ...opts, present: hasFlag(i) ? s + "_p" : null })
+}
+
+// its declaration in main(): missing until init or the first value
+let declareScalarTmp = (buf, i) => {
+  let s = tmpSym(i)
+  if (storage[i].value == "string") return c.declareVar(buf)("rh_str", s, "rh_no_str")
+  c.declareVar(buf)(cTypeOf(storage[i].value), s, "0")
+  if (hasFlag(i)) c.declareVar(buf)("bool", s + "_p", "false")
+}
+
+// the limits of each number type, the init of max and min
+const typeMin = {
+  u8: "0", u16: "0", u32: "0", u64: "0",
+  i8: "INT8_MIN", i16: "INT16_MIN", i32: "INT32_MIN", i64: "INT64_MIN",
+  f32: "-INFINITY", f64: "-INFINITY",
+}
+const typeMax = {
+  u8: "UINT8_MAX", u16: "UINT16_MAX", u32: "UINT32_MAX", u64: "UINT64_MAX",
+  i8: "INT8_MAX", i16: "INT16_MAX", i32: "INT32_MAX", i64: "INT64_MAX",
+  f32: "INFINITY", f64: "INFINITY",
+}
+
+// init tmp<i>: the reducer's start value, and present
+let emitScalarInit = (i, buf) => {
+  let q = assignments[i]
+  let s = tmpSym(i)
+  let start = { sum: "0", product: "1", count: "0", all: "true",
+    min: typeMax[storage[i].value], max: typeMin[storage[i].value] }[q.op]
+  c.stmt(buf)(c.assign(s, start))
+  if (hasFlag(i)) c.stmt(buf)(c.assign(s + "_p", "true"))
+}
+
+// update tmp<i> with the reducer's next value
+let emitScalarUpdate = (i, scope) => {
+  let q = assignments[i]
+  let buf = scope.buf
+  let s = tmpSym(i)
+  let f = s + "_p"
+  let t = storage[i].value
+  let flag = hasFlag(i)
+
+  // the value, in the state's type -- for count and all, only whether it is
+  // there matters
+  let x = emitExpr(q.arg[0], scope)
+  if (q.op != "count" && q.op != "all") {
+    x = t == "string" ? asStr(scope, x) : asScalar(scope, x, t)
+    if (!x) throw new Error("c-new: internal: reducer argument does not convert to " + t + " -- " + pretty(q))
+  }
+  let present = presentOf(x)
+
+  // stmts under cond (all of them if it always holds)
+  let when = (cond, stmts) => {
+    if (cond == null || cond == "true") return stmts.forEach(st => c.stmt(buf)(st))
+    c.if(buf)(cond, buf => stmts.forEach(st => c.stmt(buf)(st)))
+  }
+  let mark = flag ? [c.assign(f, "true")] : []
+
+  switch (q.op) {
+    case "sum": case "product": {
+      let next = `(${s} ${q.op == "sum" ? "+" : "*"} ${x.expr})`
+      let notNaN = t[0] == "f" ? `!isnan(${x.expr})` : null
+      return when(andConds(present, notNaN), [c.assign(s, flag ? `(${f} ? ${next} : ${x.expr})` : next), ...mark])
+    }
+    case "count":
+      return when(present, [c.assign(s, flag ? `(${f} ? ${s} + 1 : 1)` : `${s} + 1`), ...mark])
+    case "min": case "max": {
+      let keep = `${s} ${q.op == "min" ? "<=" : ">="} ${x.expr}`
+      return when(andConds(present, flag ? `!${f} || !(${keep})` : `!(${keep})`), [c.assign(s, x.expr), ...mark])
+    }
+    case "first": case "any":
+      return when(andConds(present, t == "string" ? `${s}.ptr == NULL` : `!${f}`), [c.assign(s, x.expr), ...mark])
+    case "last": case "single":
+      return when(present, [c.assign(s, x.expr), ...mark])
+    case "all":
+      if (present != "true") c.stmt(buf)(c.assign(f, andConds(f, present)))
+      return
+  }
+  throw new Error("c-new: internal: no scalar reducer " + q.op)
+}
+
+
 // ----- statements -----
 //
 // Each takes the statement and the scope, and pushes C lines to scope.buf.
@@ -470,10 +920,21 @@ let emitUpdateValue = (q, cur, scope) => {
 // and recorded in the body's scope (vars, gens) for the expressions
 // below.
 
+// x where it is known to be there: in the body of a test of its presence
+let known = x => ({ ...x, present: null, maybeMissing: false })
+
+// body under cond, in a block of its own: an if, or a plain block if cond
+// always holds
+let ifPresent = (buf, cond, body) => cond == null || cond == "true" ? c.block(buf)(body) : c.if(buf)(cond, body)
+
 // for v <- g (filter i):
 //   constant-folded var  -> just the body
-//   g = mkset(e)         -> { rh_val v = e; if (!rh_is_undef(v)) { body } }
-//                           (gen<i> is v itself: mkset(e)[e] is e)
+//   g = mkset(e)         -> if (<e present>) { body }, v and gen<i> being e
+//                           itself (mkset(e)[e] is e), read as v's type
+//   g typed JSON, v an integer or string by type
+//                        -> { rh_jit it<n> = rh_jit_begin(g); yyjson_val *gen<i>; ...
+//                             while (rh_jit_next_i(&it<n>, &k<m>, &gen<i>)) { T v = k<m>; body } }
+//                           (rh_jit_next_s and rh_str v for a string)
 //   otherwise            -> { rh_iter it<n> = rh_iter_begin(g); rh_val v; rh_val gen<i>;
 //                             while (rh_iter_next(&it<n>, &v, &gen<i>)) { body } }
 // The block scopes the loop's bindings to the loop.
@@ -490,44 +951,73 @@ let emitFor = (stm, scope) => {
 
   // the generator is evaluated in the outer scope, before v is bound
   let srcV = emitExpr(g1.key == "mkset" ? g1.arg[0] : g1, scope)
-  let src = asBoxed(srcV).expr
   let v = cVar(v1)
   let gen = genSym(i)
   kill(scope, v); kill(scope, gen)
 
   if (g1.key == "mkset") {
+    let varType = typeof i == "number" ? unboxedTypeOf(filters[i].arg[1]) : null
+    let val = (varType && asType(scope, srcV, varType)) || srcV
     let body = childScope(scope)
-    // v is the source's value itself, so it depends on what the source does
-    body.vars[v1] = body.gens[i] = bound(v, [...srcV.deps])
-    c.block(buf)(buf => {
-      declareLocal(buf, body.vars[v1], src)
-      c.if(buf)(presentOf(body.vars[v1]), buf => {
-        emitStmList(stm.body, body)
-      })
-    })
-  } else {
-    killWrites(scope, stm.body)
-    let body = childScope(scope)
-    // the gen is a value inside the source (gen0 = tmp0[K]): a write to the
-    // source may change it. The key is a string or number: nothing can.
-    body.vars[v1] = bound(v)
-    body.gens[i] = bound(gen, [...srcV.deps])
-    rememberGet(body, srcV, body.vars[v1], body.gens[i])
-    let it = newName(scope.ctx, "it")
-    c.block(buf)(buf => {
-      c.declareVar(buf)("rh_iter", it, c.call("rh_iter_begin", src))
-      declareLocal(buf, body.vars[v1])
-      declareLocal(buf, body.gens[i])
-      c.while(buf)(c.call("rh_iter_next", c.addr(it), c.addr(v), c.addr(gen)), buf => {
-        emitStmList(stm.body, body)
-      })
-    })
+    body.vars[v1] = body.gens[i] = known(val)
+    ifPresent(buf, presentOf(val), buf => emitStmList(stm.body, body))
+    return
   }
+
+  killWrites(scope, stm.body)
+  let body = childScope(scope)
+  let it = newName(scope.ctx, "it")
+  // the gen is a value inside the source (gen0 = tmp0[K]): a write to the
+  // source may change it. The key is a string or number: nothing can.
+  let genDeps = { deps: new Set([gen, ...srcV.deps]) }
+  let keyDeps = { deps: new Set([v]) }
+  // the key's type, from the var's
+  let keyType = typeof i == "number" && srcV.repr == REPR.JSON ? unboxedTypeOf(filters[i].arg[1]) : null
+
+  if (keyType == "string" || isIntegerType(keyType)) {
+    body.vars[v1] = keyType == "string" ? value.str(v, { ...keyDeps, maybeMissing: false }) : value.scalar(v, keyType, keyDeps)
+    body.gens[i] = value.json(gen, { ...genDeps, maybeMissing: false })
+    rememberGet(body, srcV, body.vars[v1], body.gens[i])
+    c.block(buf)(buf => {
+      c.declareVar(buf)("rh_jit", it, c.call("rh_jit_begin", srcV.expr))
+      c.declarePtr(buf)("yyjson_val", gen)
+      if (keyType == "string") {
+        c.declareVar(buf)("rh_str", v)
+        c.while(buf)(c.call("rh_jit_next_s", c.addr(it), c.addr(v), c.addr(gen)), buf => {
+          emitStmList(stm.body, body)
+        })
+      } else {
+        let k = newName(scope.ctx, "k")
+        c.declareVar(buf)("int64_t", k)
+        c.while(buf)(c.call("rh_jit_next_i", c.addr(it), c.addr(k), c.addr(gen)), buf => {
+          c.declareVar(buf)(cTypeOf(keyType), v, k)
+          emitStmList(stm.body, body)
+        })
+      }
+    })
+    return
+  }
+
+  let src = asBoxed(srcV).expr
+  body.vars[v1] = bound(v)
+  body.gens[i] = bound(gen, [...srcV.deps])
+  rememberGet(body, srcV, body.vars[v1], body.gens[i])
+  c.block(buf)(buf => {
+    c.declareVar(buf)("rh_iter", it, c.call("rh_iter_begin", src))
+    declareLocal(buf, body.vars[v1])
+    declareLocal(buf, body.gens[i])
+    c.while(buf)(c.call("rh_iter_next", c.addr(it), c.addr(v), c.addr(gen)), buf => {
+      emitStmList(stm.body, body)
+    })
+  })
 }
 
 // if v in g (filter i), v already bound:
 //   constant-folded var  -> just the body
-//   otherwise            -> { rh_val gen<i> = rh_get(g, v); if (!rh_is_undef(gen<i>)) { body } }
+//   otherwise            -> <T> e<n> = g[v]; if (<e<n> present>) { body }
+//                           (gen<i> is e<n>, the get bound as any step -- a
+//                           get already computed here is reused; T is
+//                           yyjson_val* on typed JSON, else rh_val)
 // The JS emitter writes `if (gen === undefined) continue`; nothing follows an
 // `if` in its statement list, so wrapping the body is equivalent.
 let emitIf = (stm, scope) => {
@@ -542,26 +1032,11 @@ let emitIf = (stm, scope) => {
   }
 
   let src = emitExpr(g1, scope)
-  let key = emitVarName(v1, scope)
-  let gen = genSym(i)
-  kill(scope, gen)
-
-  // an rh_get already computed here serves as the gen; otherwise gen<i>
-  // is declared, and recorded for later gets of the same text
-  let text = c.call("rh_get", asBoxed(src).expr, asBoxed(key).expr)
-  let hit = cseOn() && !src.unshared && lookup(scope.cse, text)
+  let key = typedKey(scope, emitVarName(v1, scope))
+  let gen = bind(scope, getValue(src, key))
   let body = childScope(scope)
-  body.gens[i] = hit || bound(gen, unionDeps([src, key]))
-
-  c.block(buf)(buf => {
-    if (!hit) {
-      declareLocal(buf, body.gens[i], text)
-      rememberGet(body, src, key, body.gens[i])
-    }
-    c.if(buf)(presentOf(body.gens[i]), buf => {
-      emitStmList(stm.body, body)
-    })
-  })
+  body.gens[i] = known(gen)
+  ifPresent(buf, presentOf(gen), buf => emitStmList(stm.body, body))
 }
 
 // the slot tmp<i>[fre..., extra...], NULL if the walk bails (an undefined key
@@ -584,7 +1059,9 @@ let emitInitStm = (stm, scope) => {
   let [lhs, q] = stm.arg
   let buf = scope.buf
   c.comment(buf)(`init ${pretty(lhs)} = ${pretty(q)}`)
-  if (q.fre.length == 0) {
+  if (isScalarTmp(lhs.op)) {
+    emitScalarInit(lhs.op, buf)
+  } else if (q.fre.length == 0) {
     c.stmt(buf)(c.assign(tmpSym(lhs.op), asBoxed(emitInitValue(q, scope)).expr))
   } else {
     let slot = newName(scope.ctx, "p")
@@ -602,22 +1079,23 @@ let emitInitStm = (stm, scope) => {
 // update (rt.stateful.update([K...], e2), i.e. rt.deepUpdate) is a store at
 // tmp<i>[fre..., K...] instead, one rh_slot walk over the combined path --
 // rh_slot vivifies each level, as deepUpdate does:
-//   rh_val v<n> = e2; if (!rh_is_undef(v<n>)) { rh_val *p<m> = rh_slot(...); if (p<m>) *p<m> = v<n>; }
+//   if (<e2 present>) { rh_val *p<m> = rh_slot(...); if (p<m>) *p<m> = <e2 boxed>; }
 // e2 comes first: an undefined value writes nothing, not even the levels.
 let emitUpdateStm = (stm, scope) => {
   let [lhs, q] = stm.arg
   let buf = scope.buf
   c.comment(buf)(`update ${pretty(lhs)} = ${pretty(q)}`)
   if (q.key == "update") {
-    let v = newName(scope.ctx, "v")
-    declareLocal(buf, value.boxed(v), emitBoxed(q.arg[2], scope).expr)
-    c.if(buf)(c.not(c.call("rh_is_undef", v)), buf => {
+    let v = bind(scope, asBoxed(emitExpr(q.arg[2], scope)))
+    ifPresent(buf, presentOf(v), buf => {
       let slot = newName(scope.ctx, "p")
       c.declarePtr(buf)("rh_val", slot, emitSlot(stm, childScope(scope), q.arg[1].vars))
       c.if(buf)(slot, buf => {
-        c.stmt(buf)(c.assign(c.deref(slot), v))
+        c.stmt(buf)(c.assign(c.deref(slot), v.expr))
       })
     })
+  } else if (isScalarTmp(lhs.op)) {
+    emitScalarUpdate(lhs.op, scope)
   } else if (q.fre.length == 0) {
     let tmp = tmpSym(lhs.op)
     c.stmt(buf)(c.assign(tmp, asBoxed(emitUpdateValue(q, tmp, scope)).expr))
@@ -763,14 +1241,18 @@ let emitCodeLowLevelC = (loops, ir) => {
   let scope = { buf: body, vars: {}, gens: {}, cse: newLayer(null), ctx: newCtx() }
   emitStmList(loops, scope)
 
-  // one boxed slot per assignment; rh_slot vivifies maps below it
+  // one slot per assignment: a scalar tmp's local(s), or an rh_val that
+  // rh_slot vivifies maps below
   let tmps = []
-  if (usesInput) c.declareVar(tmps)("rh_val", "inp", c.call("rh_read_input", "argc", "argv"))
-  for (let [file, sym] of inputFiles) {
-    let doc = c.call("rh_load_json", cStr(file).lit)
-    c.declareVar(tmps)("rh_val", sym, c.call("rh_jsonv", c.call("yyjson_doc_get_root", doc)))
+  // each document as its root, and as that boxed (see documentRoot)
+  let declareRoot = (sym, root) => {
+    c.declarePtr(tmps)("yyjson_val", sym + "_j", root)
+    c.declareVar(tmps)("rh_val", sym, c.call("rh_jsonv", sym + "_j"))
   }
-  assignments.forEach((_, i) => c.declareVar(tmps)("rh_val", tmpSym(i), "rh_undef"))
+  if (usesInput) declareRoot("inp", c.call("rh_read_input_json", "argc", "argv"))
+  for (let [file, sym] of inputFiles)
+    declareRoot(sym, c.call("yyjson_doc_get_root", c.call("rh_load_json", cStr(file).lit)))
+  assignments.forEach((_, i) => isScalarTmp(i) ? declareScalarTmp(tmps, i) : c.declareVar(tmps)("rh_val", tmpSym(i), "rh_undef"))
 
   let buf = []
   buf.push(`#include "rhyme_rt.h"`)
