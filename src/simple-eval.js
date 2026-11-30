@@ -8,6 +8,7 @@ const { runtime } = require('./simple-runtime')
 const { pretty, setEmitPseudoState, emitPseudo } = require('./prettyprint')
 const cgen = require('./cgen/codegen')
 const { emitCodeLowLevelC, buildBinary } = require('./c-codegen')
+const { planStorage } = require('./cnew/storage')
 const { typing, types, typeSyms } = require('./typing')
 const { optimizer } = require('./optimizer')
 
@@ -1124,6 +1125,9 @@ let compile = (q,userSettings={}) => {
     let loops = settings.optLoopgen ? scheduleC2(q) : emitLoops(q,order)
 
     if (settings.backend == "c-new") {
+      // where each tmp lives (cnew/storage.js): planned once, used by the
+      // emitter and shown in the explain record
+      backendIR.storage = planStorage(backendIR)
       code = emitCodeLowLevelC(loops, backendIR)
     } else {
       code = emitCodeLowLevel(loops)
@@ -1151,8 +1155,10 @@ let compile = (q,userSettings={}) => {
     pseudo, code, elimCopies: copies
   }
 
-  if (settings.backend == "c-new")
+  if (settings.backend == "c-new") {
+    explain.storage = backendIR.storage
     return buildBinary(code, settings, explain)
+  }
 
   let rt = runtime // make available in scope for generated code
   let func = eval(code)

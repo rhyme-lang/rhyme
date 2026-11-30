@@ -158,6 +158,17 @@ static inline rh_val rh_jsonv(yyjson_val *j) {
   return v;
 }
 
+// Boxing of typed values (the unboxed representations of src/cnew/value.js).
+// A u64 above INT64_MAX does not fit the i64 tag and becomes a double, as in
+// rh_pure_convert_u64.
+static inline rh_val rh_u64v(uint64_t u) {
+  return u > INT64_MAX ? rh_f64((double)u) : rh_i64((int64_t)u);
+}
+// an unboxed string; a NULL pointer is a missing one
+static inline rh_val rh_box_str(rh_str s) {
+  return s.ptr ? rh_strv(s.ptr, s.len) : rh_undef;
+}
+
 // Project a borrowed JSON scalar into a native tag. Containers stay RH_JSON so
 // that reading them remains zero-copy; only leaves are unwrapped.
 static inline rh_val rh_unwrap(rh_val v) {
@@ -620,6 +631,11 @@ static inline rh_val rh_pure_convert_i16(rh_val v) {
   return rh_i64((int64_t)(rh_to_uint32(rh_num(v) + 0x8000) & 0xffff) - 0x8000);
 }
 
+// Is d an integer that int64_t holds, so that (int64_t)d is defined?
+static inline bool rh_is_int64(double d) {
+  return d == trunc(d) && d >= -9223372036854775808.0 && d < 9223372036854775808.0;
+}
+
 // BigInt(x), wrapped to 64 bits. BigInt throws on a non-integer, NaN, null or
 // an object; those come out undefined here. Returns false for them.
 static inline bool rh_to_uint64(rh_val v, uint64_t *out) {
@@ -628,7 +644,7 @@ static inline bool rh_to_uint64(rh_val v, uint64_t *out) {
   if (v.tag != RH_F64 && v.tag != RH_BOOL && v.tag != RH_STR) return false;
   double d = rh_num(v);
   if (!isfinite(d) || d != trunc(d)) return false;
-  if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
+  if (rh_is_int64(d)) {
     *out = (uint64_t)(int64_t)d;
     return true;
   }
@@ -648,7 +664,7 @@ static inline rh_val rh_pure_convert_i64(rh_val v) {
 static inline rh_val rh_pure_convert_u64(rh_val v) {
   uint64_t u;
   if (rh_is_undef(v) || !rh_to_uint64(v, &u)) return rh_undef;
-  return u > INT64_MAX ? rh_f64((double)u) : rh_i64((int64_t)u);
+  return rh_u64v(u);
 }
 
 static inline rh_val rh_pure_convert_f64(rh_val v) {
@@ -1276,6 +1292,22 @@ static inline yyjson_val *rh_json_obj_get(yyjson_val *o, const char *name, uint3
   return NULL;
 }
 
+// j[key] on a borrowed JSON object or array, as obj[key] reads it: NULL when
+// missing, or when j is not a container
+static inline yyjson_val *rh_json_get(yyjson_val *j, rh_val key) {
+  if (!j || rh_is_undef(key)) return NULL;
+  if (yyjson_is_obj(j)) {
+    // a string is already the name; anything else renders to one
+    rh_val u = rh_unwrap(key);
+    char buf[16];
+    rh_str k = u.tag == RH_STR ? rh_val_str(u) : rh_key_name(rh_to_key(u), buf);
+    return rh_json_obj_get(j, k.ptr, k.len);
+  }
+  uint32_t i;
+  if (yyjson_is_arr(j)) return rh_index(key, &i) ? rh_json_arr_at(j, i) : NULL;
+  return NULL;
+}
+
 static inline rh_val rh_get(rh_val obj, rh_val key) {
   if (rh_is_undef(obj) || rh_is_undef(key)) return rh_undef;
   uint32_t i;
@@ -1286,17 +1318,7 @@ static inline rh_val rh_get(rh_val obj, rh_val key) {
   }
   if (obj.tag == RH_JSON) {
     yyjson_val *j = obj.u.json;
-    if (yyjson_is_obj(j)) {
-      // a string is already the name; anything else renders to one
-      rh_val u = rh_unwrap(key);
-      char buf[16];
-      rh_str k = u.tag == RH_STR ? rh_val_str(u) : rh_key_name(rh_to_key(u), buf);
-      return rh_jsonv(rh_json_obj_get(j, k.ptr, k.len));
-    }
-    if (yyjson_is_arr(j)) {
-      if (!rh_index(key, &i)) return rh_undef;
-      return rh_jsonv(rh_json_arr_at(j, i));
-    }
+    if (yyjson_is_obj(j) || yyjson_is_arr(j)) return rh_jsonv(rh_json_get(j, key));
     if (yyjson_is_str(j)) obj = rh_unwrap(obj);
   }
   if (obj.tag == RH_STR) {
@@ -1432,6 +1454,221 @@ static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
   return cur;
 }
 
+// ----- typed access: the unboxed representations of src/cnew/value.js -----
+//
+// Where the schema gives a value a concrete type, c-new reads input JSON as
+// yyjson_val* and C scalars directly, and computes with C's operators in the
+// C types, as the old "c" backend does.
+//
+// The schema is a contract: a typed read of a value that does not have its
+// type aborts (rh_schema_fail). Missing values are not violations where the
+// schema allows them; the reads take `req`, whether the value must be there.
+
+static const rh_str rh_no_str = {NULL, 0};
+
+static inline void rh_schema_fail(const char *want, yyjson_val *j) {
+  fprintf(stderr, "rhyme: input does not match schema: expected %s, got %s\n", want,
+          j ? yyjson_get_type_desc(j) : "nothing");
+  exit(1);
+}
+
+// The integer a JSON number holds, if it holds one; an integral real counts.
+static inline bool rh_j_int64(yyjson_val *j, int64_t *out) {
+  if (yyjson_is_sint(j)) { *out = yyjson_get_sint(j); return true; }
+  if (yyjson_is_uint(j)) {
+    uint64_t u = yyjson_get_uint(j);
+    if (u > INT64_MAX) return false;
+    *out = (int64_t)u;
+    return true;
+  }
+  if (yyjson_is_real(j)) {
+    double d = yyjson_get_real(j);
+    if (!rh_is_int64(d)) return false;
+    *out = (int64_t)d;
+    return true;
+  }
+  return false;
+}
+
+// rh_j_<type>(j, req): the value of JSON j as a C value of a Rhyme type. A
+// NULL j is 0 (the caller tracks presence), or a violation if req. A number
+// out of the type's range is a violation, not wrapped around.
+#define RH_J_INT(NAME, T, LO, HI)                                       \
+  static inline T rh_j_##NAME(yyjson_val *j, bool req) {                \
+    int64_t v;                                                          \
+    if (!j) {                                                           \
+      if (req) rh_schema_fail(#NAME, j);                                \
+      return 0;                                                         \
+    }                                                                   \
+    if (!rh_j_int64(j, &v) || v < (int64_t)(LO) || v > (int64_t)(HI))   \
+      rh_schema_fail(#NAME, j);                                         \
+    return (T)v;                                                        \
+  }
+RH_J_INT(u8, uint8_t, 0, UINT8_MAX)
+RH_J_INT(u16, uint16_t, 0, UINT16_MAX)
+RH_J_INT(u32, uint32_t, 0, UINT32_MAX)
+RH_J_INT(i8, int8_t, INT8_MIN, INT8_MAX)
+RH_J_INT(i16, int16_t, INT16_MIN, INT16_MAX)
+RH_J_INT(i32, int32_t, INT32_MIN, INT32_MAX)
+RH_J_INT(i64, int64_t, INT64_MIN, INT64_MAX)
+#undef RH_J_INT
+
+static inline uint64_t rh_j_u64(yyjson_val *j, bool req) {
+  if (!j) {
+    if (req) rh_schema_fail("u64", j);
+    return 0;
+  }
+  if (yyjson_is_uint(j)) return yyjson_get_uint(j);
+  int64_t v;
+  if (yyjson_is_sint(j) && (v = yyjson_get_sint(j)) >= 0) return (uint64_t)v;
+  if (yyjson_is_real(j)) {
+    double d = yyjson_get_real(j);
+    if (d == trunc(d) && d >= 0 && d < 18446744073709551616.0) return (uint64_t)d;
+  }
+  rh_schema_fail("u64", j);
+  return 0;
+}
+
+static inline double rh_j_f64(yyjson_val *j, bool req) {
+  if (!j) {
+    if (req) rh_schema_fail("f64", j);
+    return 0;
+  }
+  if (!yyjson_is_num(j)) rh_schema_fail("f64", j);
+  return yyjson_get_num(j);
+}
+
+static inline float rh_j_f32(yyjson_val *j, bool req) {
+  if (!j) {
+    if (req) rh_schema_fail("f32", j);
+    return 0;
+  }
+  if (!yyjson_is_num(j)) rh_schema_fail("f32", j);
+  double d = yyjson_get_num(j);
+  if (fabs(d) > FLT_MAX) rh_schema_fail("f32", j);
+  return (float)d;
+}
+
+static inline bool rh_j_boolean(yyjson_val *j, bool req) {
+  if (!j) {
+    if (req) rh_schema_fail("boolean", j);
+    return false;
+  }
+  if (!yyjson_is_bool(j)) rh_schema_fail("boolean", j);
+  return yyjson_get_bool(j);
+}
+
+// a string: missing is the NULL pointer, as in every rh_str
+static inline rh_str rh_j_str(yyjson_val *j, bool req) {
+  if (!j) {
+    if (req) rh_schema_fail("string", j);
+    return rh_no_str;
+  }
+  if (!yyjson_is_str(j)) rh_schema_fail("string", j);
+  return rh_str_lit(yyjson_get_str(j), (uint32_t)yyjson_get_len(j));
+}
+
+// rh_json_get with a typed key: a name, a string, an integer. A name in an
+// object -- a field read, typed code's most frequent step -- goes straight
+// to the member lookup rh_json_get would make.
+static inline yyjson_val *rh_jget(yyjson_val *j, const char *name, uint32_t len) {
+  if (j && yyjson_is_obj(j)) return rh_json_obj_get(j, name, len);
+  return rh_json_get(j, rh_strv(name, len));
+}
+static inline yyjson_val *rh_jget_s(yyjson_val *j, rh_str k) {
+  return k.ptr ? rh_json_get(j, rh_strv(k.ptr, k.len)) : NULL;
+}
+static inline yyjson_val *rh_jat(yyjson_val *j, int64_t i) {
+  return rh_json_get(j, rh_i64(i));
+}
+
+// Iteration over a borrowed JSON container with typed keys: _i yields the
+// key as an integer (an array index, or an object member's integer name),
+// _s as a string (a member's name, or an array index rendered). Anything but
+// a container, or NULL, has no entries.
+typedef struct {
+  yyjson_val *c;
+  size_t i;
+  yyjson_obj_iter oi;
+  yyjson_arr_iter ai;
+} rh_jit;
+
+static inline rh_jit rh_jit_begin(yyjson_val *c) {
+  rh_jit it;
+  memset(&it, 0, sizeof it);
+  if (c && yyjson_is_obj(c)) yyjson_obj_iter_init(c, &it.oi);
+  else if (c && yyjson_is_arr(c)) yyjson_arr_iter_init(c, &it.ai);
+  else c = NULL;
+  it.c = c;
+  return it;
+}
+
+static inline bool rh_jit_next_i(rh_jit *it, int64_t *key, yyjson_val **val) {
+  if (!it->c) return false;
+  if (yyjson_is_arr(it->c)) {
+    yyjson_val *e = yyjson_arr_iter_next(&it->ai);
+    if (!e) return false;
+    *key = (int64_t)it->i++;
+    *val = e;
+    return true;
+  }
+  yyjson_val *k = yyjson_obj_iter_next(&it->oi);
+  if (!k) return false;
+  double d = rh_parse_num(yyjson_get_str(k), (uint32_t)yyjson_get_len(k));
+  if (!rh_is_int64(d)) rh_schema_fail("an integer key", k);
+  *key = (int64_t)d;
+  *val = yyjson_obj_iter_get_val(k);
+  return true;
+}
+
+static inline bool rh_jit_next_s(rh_jit *it, rh_str *key, yyjson_val **val) {
+  if (!it->c) return false;
+  if (yyjson_is_arr(it->c)) {
+    yyjson_val *e = yyjson_arr_iter_next(&it->ai);
+    if (!e) return false;
+    char *s = (char *)rh_alloc(24);
+    *key = rh_str_lit(s, (uint32_t)snprintf(s, 24, "%zu", it->i++));
+    *val = e;
+    return true;
+  }
+  yyjson_val *k = yyjson_obj_iter_next(&it->oi);
+  if (!k) return false;
+  *key = rh_str_lit(yyjson_get_str(k), (uint32_t)yyjson_get_len(k));
+  *val = yyjson_obj_iter_get_val(k);
+  return true;
+}
+
+// A boxed value as a typed one, where a typed consumer reads a boxed
+// producer (a tmp, a projection key). Missing is 0 or the NULL string; the
+// caller tests presence on the rh_val. A fraction becomes an integer as a C
+// cast does, toward zero, and wraps around modulo 2^64.
+static inline uint64_t rh_unbox_u64(rh_val v) {
+  uint64_t u;
+  if (rh_to_uint64(v, &u)) return u;
+  double d = rh_num(v);
+  if (!isfinite(d)) return 0;
+  return rh_to_uint64(rh_f64(trunc(d)), &u) ? u : 0;
+}
+static inline int64_t rh_unbox_i64(rh_val v) { return (int64_t)rh_unbox_u64(v); }
+static inline double rh_unbox_f64(rh_val v) { return rh_num(v); }
+static inline bool rh_unbox_boolean(rh_val v) {
+  v = rh_unwrap(v);
+  return v.tag == RH_BOOL && v.u.b;
+}
+static inline rh_str rh_unbox_str(rh_val v) {
+  return rh_is_undef(v) ? rh_no_str : rh_to_string(v);
+}
+
+// concat on strings; missing if either is
+static inline rh_str rh_str_concat(rh_str a, rh_str b) {
+  if (!a.ptr || !b.ptr) return rh_no_str;
+  char *d = (char *)rh_alloc(a.len + b.len + 1);
+  memcpy(d, a.ptr, a.len);
+  memcpy(d + a.len, b.ptr, b.len);
+  d[a.len + b.len] = 0;
+  return rh_str_lit(d, a.len + b.len);
+}
+
 // ----- output: JSON.stringify -----
 
 static inline void rh_print_val(rh_val v);
@@ -1546,17 +1783,18 @@ static inline yyjson_doc *rh_load_json(const char *path) {
   return doc;
 }
 
-// The query's runtime input (JS's `inp`): JSON text in argv[1]. No argument
-// is undefined, as inp is when the query is called without one.
-static inline rh_val rh_read_input(int argc, char **argv) {
-  if (argc < 2) return rh_undef;
+// The query's runtime input (JS's `inp`): JSON text in argv[1], as the root
+// of its document. No argument is NULL -- undefined, as inp is when the query
+// is called without one.
+static inline yyjson_val *rh_read_input_json(int argc, char **argv) {
+  if (argc < 2) return NULL;
   yyjson_read_err err;
   yyjson_doc *doc = yyjson_read_opts(argv[1], strlen(argv[1]), 0, NULL, &err);
   if (!doc) {
     fprintf(stderr, "rhyme: cannot parse input: %s\n", err.msg);
     exit(1);
   }
-  return rh_jsonv(yyjson_doc_get_root(doc));
+  return yyjson_doc_get_root(doc);
 }
 
 #endif // RHYME_RT_H

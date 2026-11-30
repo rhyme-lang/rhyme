@@ -129,16 +129,16 @@ test("an if reuses a get already computed as its gen", () => {
   expect(code).not.toContain("gen1")
 })
 
-test("sibling ifs on one filter each declare their gen in their own block", () => {
+test("sibling ifs on one filter share their gen", () => {
+  // an if's gen is its get, bound before the if: a sibling if on the same
+  // filter, in the same block, reuses it
   let body = () => ifIn("K", 1, other, [update(2, sum(get(other, v("K")), ["K"]))])
   let code = emit([loop("K", 0, data, [body(), body()])])
-  expect(count(code, "rh_val gen1 = ")).toBe(2)
-  // each declaration opens its own block
-  for (let l of code.split("\n").map((l, i, ls) => [l, ls[i - 1]]).filter(([l]) => l.includes("rh_val gen1 =")))
-    expect(l[1].trim()).toBe("{")
-  // with cse off the gen is still a local, read by the body
-  let off = emit([loop("K", 0, data, [body()])], { cse: false })
-  expect(count(off, "rh_val gen1 = ")).toBe(1)
+  expect(count(code, ", K);")).toBe(1)
+  expect(count(code, "if (!rh_is_undef(e3))")).toBe(2)
+  // with cse off each if gets its own, and the body reads its own too
+  let off = emit([loop("K", 0, data, [body(), body()])], { cse: false })
+  expect(count(off, ", K);")).toBe(4)
   expect(off).toContain("rh_stateful_sum(*p")
 })
 
