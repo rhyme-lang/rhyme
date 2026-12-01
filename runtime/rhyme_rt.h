@@ -851,6 +851,20 @@ static inline rh_str rh_key_name(rh_val k, char buf[16]) {
   return rh_str_lit(buf, (uint32_t)snprintf(buf, 16, "%u", (uint32_t)k.u.i64));
 }
 
+// A key as a number, for a loop whose variable is typed as one (rt.keyNum):
+// an index is one already, any other name is parsed as Number(k) would. A
+// name that spells no number can only come from input violating its schema.
+static inline rh_val rh_key_num(rh_val k) {
+  k = rh_unwrap(k);
+  if (k.tag == RH_I64 || k.tag == RH_F64) return k;
+  double d = k.tag == RH_STR && k.len > 0 ? rh_parse_num(k.u.str, k.len) : NAN;
+  if (isnan(d)) {
+    fprintf(stderr, "rhyme: input does not match schema: a key is not a number\n");
+    exit(1);
+  }
+  return rh_is_int64(d) && fabs(d) <= 9007199254740991.0 ? rh_i64((int64_t)d) : rh_f64(d);
+}
+
 // ----- maps -----
 //
 // Insertion-ordered, as JSON.stringify of a JS object mostly is. JS moves

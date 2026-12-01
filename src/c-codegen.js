@@ -54,7 +54,7 @@ const { REPR, value, unionDeps, asBoxed, cDeclType, presentOf, cConst } = requir
 const { cTypes, cTypeOf, isNumberType, isIntegerType, boxClass, unboxedType, mayBeMissing } = require("./cnew/types")
 const { planStorage } = require("./cnew/storage")
 // helpers shared with the js emitter
-const { initRequired, isFresh, constForVar, updateKeys } = require("./simple-codegen")
+const { initRequired, isFresh, constForVar, updateKeys, keyNumVar } = require("./simple-codegen")
 const { c } = require("./cgen/c-emitter")
 const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
 
@@ -1007,6 +1007,7 @@ let emitFor = (stm, scope) => {
     declareLocal(buf, body.vars[v1])
     declareLocal(buf, body.gens[i])
     c.while(buf)(c.call("rh_iter_next", c.addr(it), c.addr(v), c.addr(gen)), buf => {
+      emitKeyNum(buf, v1, v)
       emitStmList(stm.body, body)
     })
   })
@@ -1152,6 +1153,12 @@ let emitInitTemp = (stm, scope) => {
   killWrites(scope, [stm])
 }
 
+// rh_iter gives a key as an index (an integer) or a name (a string); a var
+// typed as a number takes each key as one (keyNumVar in simple-codegen.js)
+let emitKeyNum = (buf, v1, v) => {
+  if (keyNumVar(v1)) c.stmt(buf)(c.assign(v, c.call("rh_key_num", v)))
+}
+
 // a loop over the keys of src, binding v1 in body; the value goes to a
 // scratch local nothing reads
 let emitKeyLoop = (buf, v1, src, body, inner) => {
@@ -1164,7 +1171,10 @@ let emitKeyLoop = (buf, v1, src, body, inner) => {
     c.declareVar(buf)("rh_iter", it, c.call("rh_iter_begin", src))
     declareLocal(buf, body.vars[v1])
     declareLocal(buf, value.boxed(val))
-    c.while(buf)(c.call("rh_iter_next", c.addr(it), c.addr(v), c.addr(val)), inner)
+    c.while(buf)(c.call("rh_iter_next", c.addr(it), c.addr(v), c.addr(val)), buf => {
+      emitKeyNum(buf, v1, v)
+      inner(buf)
+    })
   })
 }
 
