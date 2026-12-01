@@ -481,6 +481,9 @@ rt.stateful.update_init = (x0) => () => {
 rt.stateful.update = (x1,x2) => s => {
   if (x1 === undefined) return s
   if (x2 === undefined) return s
+  // a missing key on the path stores nothing: a var key is always bound, but
+  // a constant key may be nothing ('false' preprocesses to undefined)
+  if (x1 instanceof Array && x1.includes(undefined)) return s
   if (s === undefined) s = {} // not intialized? assume empty object
   if (typeof s !== "object") return s // not an object? do nothing
   if (x1 instanceof Array) {

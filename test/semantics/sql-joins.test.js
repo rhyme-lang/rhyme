@@ -66,12 +66,6 @@ test("innerJoin1", () => {
 })
 
 test("innerJoin2", () => {
-  // NOTE: the result field is 'custName', not 'name'. A constant object key is
-  // desugared to a grouping variable via mkset, and canonicalVarName hashes the
-  // mkset node, so every literal "name" shares one variable K. With 'name'
-  // inside customersMap's records and a result field 'name' around it, the
-  // nested K reads as correlated with the outer one and customersMap gets
-  // recomputed indexed by "name". Same in the tests below.
   let ordersMap = rh`{
     orders.*o1.customerID: [{
       id: orders.*o1.id,

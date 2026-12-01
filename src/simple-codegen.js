@@ -1,5 +1,3 @@
-const { api } = require('./rhyme')
-const { parse } = require('./parser')
 const { sets } = require('./shared')
 const { scc } = require('./scc')
 const { generate } = require('./new-codegen')
@@ -78,6 +76,17 @@ let resolveConstForVar = s => {
     }
   }
   return c
+}
+
+// The key of an update q, as the list of keys of the path it stores at below
+// its slot. q.arg[1] is one of:
+//   var K              a group key, bound by its generator mkset(e)[K]
+//   (vars *A *B ...)   several keys: the top-level wrapper, or a placeholder
+//                      key filled in by inferBound
+//   const c            a constant key (extract0): one field, nothing bound
+let updateKeys = q => {
+  let k = q.arg[1]
+  return k.key == "pure" && k.op == "vars" ? k.arg : [k]
 }
 
 
@@ -234,7 +243,7 @@ let emitStmUpdate = (q, scope) => {
   } else if (q.key == "update") {
     // let e0 = codegen(q.arg[0], scope)
     let e2 = codegen(q.arg[2], scope)
-    let e1 = q.arg[1].vars.map(quoteVar)
+    let e1 = updateKeys(q).map(k => k.key == "var" ? quoteVar(k.op) : codegen(k, scope))
     return "rt.stateful.update(["+e1+"], "+e2+")"
   } else {
     console.error("unknown op", q)
@@ -1552,6 +1561,7 @@ let translateToNewCodegen = q => {
 
 
 exports.initRequired = initRequired
+exports.updateKeys = updateKeys
 
 exports.pretty = pretty
 
