@@ -162,7 +162,7 @@ let childScope = scope => ({
 // which the per-tmp kills handle.
 //
 // Not shared: values that may be a new object made by this evaluation ({}
-// and [] constants, mkset, mkTuple, flatten, singleton) or computed from one
+// and [] constants, mkset, record, flatten, singleton) or computed from one
 // -- the `unshared` flag of cnew/value.js. Each use gets a local of its own:
 // two uses must get two objects, since either may be stored and mutated.
 
@@ -678,10 +678,11 @@ let unsharedCall = (f, pre, xs) =>
 
 let emitMkset = (q, scope) => unsharedCall("rh_singleton", [], [emitExpr(q.arg[0], scope)])
 
-// mkTuple (settings.mkTuple): rh_mktuple(n, k1, v1, k2, v2, ...)
-let emitMkTuple = (q, scope) => {
+// record (settings.record): rh_record(n, k1, v1, k2, v2, ...); a maybe
+// record ({...}?) is rh_record_maybe, undefined if it stores no field
+let emitRecord = (q, scope) => {
   let xs = q.arg.map(x => emitExpr(x, scope))
-  return unsharedCall("rh_mktuple", [xs.length], xs)
+  return unsharedCall(q.mode == "maybe" ? "rh_record_maybe" : "rh_record", [xs.length], xs)
 }
 
 // loadJSON "f": each distinct path is parsed once, into a local declared at
@@ -743,7 +744,7 @@ let emitExpr1 = (q, scope) => {
     case "input": return emitInput(q, scope)
     // a hint only informs the analysis; as a value it is {}, as in JS
     case "hint": return value.boxed(cConst({}), { unshared: true })
-    case "mkTuple": return emitMkTuple(q, scope)
+    case "record": return emitRecord(q, scope)
     case "stateful": case "prefix": case "update":
       throw new Error("c-new: unexpected nested assignment " + pretty(q))
     default:
