@@ -1119,20 +1119,35 @@ static inline rh_val rh_stateful_mkset(rh_val s, rh_val x) {
   return s;
 }
 
-// rt.mkTuple: a record from n arguments, alternating key and value. A field
+// rt.record: a record from n arguments, alternating key and value. A field
 // whose value is undefined is omitted; with none left it is the empty object,
 // not undefined.
-static inline rh_val rh_mktuple(int n, ...) {
+// A field whose key or value is undefined is omitted (rt.record).
+static inline rh_map *rh_record_fields(int n, va_list ap) {
   rh_map *m = rh_map_new();
-  va_list ap;
-  va_start(ap, n);
   for (int i = 0; i + 1 < n; i += 2) {
     rh_val k = va_arg(ap, rh_val);
     rh_val v = va_arg(ap, rh_val);
-    if (!rh_is_undef(v)) rh_map_set(m, k, v);
+    if (!rh_is_undef(k) && !rh_is_undef(v)) rh_map_set(m, k, v);
   }
+  return m;
+}
+
+static inline rh_val rh_record(int n, ...) {
+  va_list ap;
+  va_start(ap, n);
+  rh_map *m = rh_record_fields(n, ap);
   va_end(ap);
   return rh_mapv(m);
+}
+
+// a maybe record {...}?: undefined if it stores no field (rt.recordMaybe)
+static inline rh_val rh_record_maybe(int n, ...) {
+  va_list ap;
+  va_start(ap, n);
+  rh_map *m = rh_record_fields(n, ap);
+  va_end(ap);
+  return m->count == 0 ? rh_undef : rh_mapv(m);
 }
 
 // ----- generic get: obj[key] over maps, arrays, strings and borrowed JSON -----
