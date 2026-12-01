@@ -126,6 +126,21 @@ static inline rh_str rh_val_str(rh_val v) {
   return s;
 }
 
+// the missing string: rh_str is missing as a NULL pointer
+static const rh_str rh_no_str = {NULL, 0};
+
+// the string of a JSON string node -- a value or a member name -- borrowed
+// from its document
+static inline rh_str rh_jstr(yyjson_val *j) {
+  rh_str s = {yyjson_get_str(j), (uint32_t)yyjson_get_len(j)};
+  return s;
+}
+
+// the largest integer a double holds exactly and contiguously, 2^53 - 1
+#define RH_MAX_SAFE 9007199254740991.0
+// array indices are below this, 2^32 - 1, as in JS
+#define RH_INDEX_LIMIT 4294967295LL
+
 static const rh_val rh_undef = {RH_UNDEF, 0, {0}};
 static const rh_val rh_null = {RH_NULL, 0, {0}};
 
@@ -178,20 +193,22 @@ static inline rh_val rh_unwrap(rh_val v) {
     case YYJSON_TYPE_NULL: return rh_null;
     case YYJSON_TYPE_BOOL: return rh_bool(yyjson_get_bool(j));
     case YYJSON_TYPE_NUM:
-      if (yyjson_get_subtype(j) == YYJSON_SUBTYPE_REAL)
-        return rh_f64(yyjson_get_real(j));
-      if (yyjson_get_subtype(j) == YYJSON_SUBTYPE_UINT && yyjson_get_uint(j) > INT64_MAX)
-        return rh_f64((double)yyjson_get_uint(j));
+      if (yyjson_get_subtype(j) == YYJSON_SUBTYPE_REAL) return rh_f64(yyjson_get_real(j));
+      if (yyjson_get_subtype(j) == YYJSON_SUBTYPE_UINT) return rh_u64v(yyjson_get_uint(j));
       return rh_i64(yyjson_get_sint(j));
     case YYJSON_TYPE_STR:
-      return rh_strv(yyjson_get_str(j), (uint32_t)yyjson_get_len(j));
+      return rh_box_str(rh_jstr(j));
     default: return v; // arr / obj stay borrowed
   }
 }
 
+static inline bool rh_is_null(rh_val v) {
+  return v.tag == RH_NULL || (v.tag == RH_JSON && yyjson_is_null(v.u.json));
+}
+
 // null or undefined: what JS's `??` and `??=` test for
 static inline bool rh_is_nullish(rh_val v) {
-  return rh_is_undef(v) || rh_unwrap(v).tag == RH_NULL;
+  return rh_is_undef(v) || rh_is_null(v);
 }
 
 static inline bool rh_is_arr(rh_val v) {
@@ -212,6 +229,25 @@ static inline bool rh_str_eq(rh_str a, rh_str b) {
 static inline rh_str rh_str_lit(const char *p, uint32_t n) {
   rh_str s = {p, n};
   return s;
+}
+
+// concat on strings; missing if either is
+static inline rh_str rh_str_concat(rh_str a, rh_str b) {
+  if (!a.ptr || !b.ptr) return rh_no_str;
+  char *d = (char *)rh_alloc(a.len + b.len + 1);
+  memcpy(d, a.ptr, a.len);
+  memcpy(d + a.len, b.ptr, b.len);
+  d[a.len + b.len] = 0;
+  return rh_str_lit(d, a.len + b.len);
+}
+
+// murmur3's 64-bit finalizer: mixes every input bit into the low bits a
+// power-of-two table masks off -- for dense integer keys and pointers
+static inline uint64_t rh_mix64(uint64_t x) {
+  x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
+  x ^= x >> 33;
+  return x;
 }
 
 static inline unsigned long rh_hash_str(const char *s, uint32_t n) {
@@ -263,7 +299,7 @@ static inline int rh_num_to_str(char *out, size_t cap, double d) {
   if (isnan(d)) return snprintf(out, cap, "NaN");
   if (isinf(d)) return snprintf(out, cap, d > 0 ? "Infinity" : "-Infinity");
   if (d == 0) return snprintf(out, cap, "0"); // also -0
-  if (d == trunc(d) && fabs(d) < 9007199254740992.0)
+  if (d == trunc(d) && fabs(d) <= RH_MAX_SAFE)
     return snprintf(out, cap, "%lld", (long long)d);
 
   char tmp[40];
@@ -560,21 +596,14 @@ static inline rh_val rh_pure_mod(rh_val a, rh_val b) {
 // String(x1) + String(x2)
 static inline rh_val rh_pure_concat(rh_val a, rh_val b) {
   RH_UNDEF_IF_MISSING2(a, b)
-  rh_str x = rh_to_string(a), y = rh_to_string(b);
-  char *d = (char *)rh_alloc(x.len + y.len + 1);
-  memcpy(d, x.ptr, x.len);
-  memcpy(d + x.len, y.ptr, y.len);
-  d[x.len + y.len] = 0;
-  return rh_strv(d, x.len + y.len);
+  return rh_box_str(rh_str_concat(rh_to_string(a), rh_to_string(b)));
 }
 
 // and/andAlso/orElse do NOT propagate undefined the usual way
 static inline rh_val rh_pure_and(rh_val a, rh_val b) {
   return rh_is_undef(a) ? rh_undef : b;
 }
-static inline rh_val rh_pure_andAlso(rh_val a, rh_val b) {
-  return rh_is_undef(a) ? rh_undef : b;
-}
+#define rh_pure_andAlso rh_pure_and // the same function in rt.pure
 static inline rh_val rh_pure_orElse(rh_val a, rh_val b) {
   return rh_is_undef(a) ? b : a;
 }
@@ -729,6 +758,8 @@ static inline rh_val rh_stateful_max(rh_val s, rh_val x) {
   return (c >= 0 && c != 2) ? s : x;
 }
 
+// first keeps the first value present, last the last. In rt.stateful, any
+// is first and single is last (minus a warning when two values differ).
 static inline rh_val rh_stateful_first(rh_val s, rh_val x) {
   if (rh_is_undef(x)) return s;
   if (rh_is_undef(s)) return x;
@@ -738,16 +769,8 @@ static inline rh_val rh_stateful_last(rh_val s, rh_val x) {
   if (rh_is_undef(x)) return s;
   return x;
 }
-static inline rh_val rh_stateful_single(rh_val s, rh_val x) {
-  if (rh_is_undef(x)) return s;
-  if (rh_is_undef(s)) return x;
-  return x;
-}
-static inline rh_val rh_stateful_any(rh_val s, rh_val x) {
-  if (rh_is_undef(x)) return s;
-  if (rh_is_undef(s)) return x;
-  return s;
-}
+#define rh_stateful_any rh_stateful_first
+#define rh_stateful_single rh_stateful_last
 static inline rh_val rh_stateful_all_init(void) { return rh_bool(true); }
 static inline rh_val rh_stateful_all(rh_val s, rh_val x) {
   if (rh_is_undef(x) || rh_is_undef(s)) return rh_undef;
@@ -784,7 +807,7 @@ static inline bool rh_str_index_of(rh_str s, uint32_t *out) {
     if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
     d = d * 10 + (uint64_t)(s.ptr[i] - '0');
   }
-  if (d >= 4294967295ULL) return false;
+  if (d >= (uint64_t)RH_INDEX_LIMIT) return false;
   *out = (uint32_t)d;
   return true;
 }
@@ -795,13 +818,13 @@ static inline bool rh_str_index_of(rh_str s, uint32_t *out) {
 static inline bool rh_index(rh_val key, uint32_t *out) {
   key = rh_unwrap(key);
   if (key.tag == RH_I64) {
-    if (key.u.i64 < 0 || key.u.i64 >= 4294967295LL) return false;
+    if (key.u.i64 < 0 || key.u.i64 >= RH_INDEX_LIMIT) return false;
     *out = (uint32_t)key.u.i64;
     return true;
   }
   if (key.tag == RH_F64) {
     double d = key.u.f64;
-    if (!(d >= 0 && d < 4294967295.0 && d == trunc(d))) return false;
+    if (!(d >= 0 && d < (double)RH_INDEX_LIMIT && d == trunc(d))) return false;
     *out = (uint32_t)d;
     return true;
   }
@@ -835,13 +858,7 @@ static inline bool rh_key_eq(rh_val a, rh_val b) {
 
 static inline unsigned long rh_key_hash(rh_val k) {
   if (k.tag == RH_STR) return rh_hash_str(k.u.str, k.len);
-  // murmur3's finalizer: indices are often dense, and the table masks off the
-  // low bits
-  uint64_t x = (uint64_t)k.u.i64;
-  x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
-  x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
-  x ^= x >> 33;
-  return (unsigned long)x;
+  return (unsigned long)rh_mix64((uint64_t)k.u.i64);
 }
 
 // A canonical key's name as text, for a lookup in a borrowed JSON object. An
@@ -851,18 +868,24 @@ static inline rh_str rh_key_name(rh_val k, char buf[16]) {
   return rh_str_lit(buf, (uint32_t)snprintf(buf, 16, "%u", (uint32_t)k.u.i64));
 }
 
-// A key as a number, for a loop whose variable is typed as one (rt.keyNum):
-// an index is one already, any other name is parsed as Number(k) would. A
-// name that spells no number can only come from input violating its schema.
-static inline rh_val rh_key_num(rh_val k) {
-  k = rh_unwrap(k);
-  if (k.tag == RH_I64 || k.tag == RH_F64) return k;
-  double d = k.tag == RH_STR && k.len > 0 ? rh_parse_num(k.u.str, k.len) : NAN;
+// A member name as the number a number-typed var binds it as (rt.keyNum):
+// Number(name). A name that spells no number -- "" included -- can only come
+// from input violating its schema.
+static inline double rh_name_num(rh_str name) {
+  double d = name.len > 0 ? rh_parse_num(name.ptr, name.len) : NAN;
   if (isnan(d)) {
     fprintf(stderr, "rhyme: input does not match schema: a key is not a number\n");
     exit(1);
   }
-  return rh_is_int64(d) && fabs(d) <= 9007199254740991.0 ? rh_i64((int64_t)d) : rh_f64(d);
+  return d;
+}
+
+// A key, canonical as rh_iter gives it, as a number: an index is one
+// already, a name goes through rh_name_num.
+static inline rh_val rh_key_num(rh_val k) {
+  if (k.tag == RH_I64) return k;
+  double d = rh_name_num(k.tag == RH_STR ? rh_val_str(k) : rh_no_str);
+  return rh_is_int64(d) && fabs(d) <= RH_MAX_SAFE ? rh_i64((int64_t)d) : rh_f64(d);
 }
 
 // ----- maps -----
@@ -912,18 +935,26 @@ static inline void rh_map_reindex(rh_map *m, uint32_t cap) {
   }
 }
 
+// The index position of a canonical key with hash h: the one holding its
+// entry, or the empty one where its entry would go.
+static inline uint32_t rh_map_find(rh_map *m, rh_val key, unsigned long h) {
+  uint32_t p = (uint32_t)(h & (m->index_cap - 1));
+  while (m->index[p] != -1) {
+    rh_entry *e = &m->entries[m->index[p]];
+    if (e->hash == h && rh_key_eq(e->key, key)) return p;
+    p = (p + 1) & (m->index_cap - 1);
+  }
+  return p;
+}
+
 // Returns the entry slot for a canonical key, creating it if absent. *created
 // reports which.
 static inline rh_entry *rh_map_slot_k(rh_map *m, rh_val key, bool *created) {
   unsigned long h = rh_key_hash(key);
-  uint32_t p = (uint32_t)(h & (m->index_cap - 1));
-  while (m->index[p] != -1) {
-    rh_entry *e = &m->entries[m->index[p]];
-    if (e->hash == h && rh_key_eq(e->key, key)) {
-      if (created) *created = false;
-      return e;
-    }
-    p = (p + 1) & (m->index_cap - 1);
+  uint32_t p = rh_map_find(m, key, h);
+  if (m->index[p] != -1) {
+    if (created) *created = false;
+    return &m->entries[m->index[p]];
   }
   if (m->count == m->cap) {
     rh_entry *old = m->entries;
@@ -947,14 +978,8 @@ static inline rh_entry *rh_map_slot_k(rh_map *m, rh_val key, bool *created) {
 }
 
 static inline rh_val rh_map_get_k(rh_map *m, rh_val key) {
-  unsigned long h = rh_key_hash(key);
-  uint32_t p = (uint32_t)(h & (m->index_cap - 1));
-  while (m->index[p] != -1) {
-    rh_entry *e = &m->entries[m->index[p]];
-    if (e->hash == h && rh_key_eq(e->key, key)) return e->val;
-    p = (p + 1) & (m->index_cap - 1);
-  }
-  return rh_undef;
+  uint32_t p = rh_map_find(m, key, rh_key_hash(key));
+  return m->index[p] == -1 ? rh_undef : m->entries[m->index[p]].val;
 }
 
 static inline void rh_map_set_k(rh_map *m, rh_val key, rh_val v) {
@@ -1092,7 +1117,7 @@ static inline rh_val rh_update_init(rh_val v) {
     yyjson_obj_iter_init(v.u.json, &it);
     yyjson_val *k;
     while ((k = yyjson_obj_iter_next(&it)))
-      rh_map_set(m, rh_strv(yyjson_get_str(k), (uint32_t)yyjson_get_len(k)),
+      rh_map_set(m, rh_box_str(rh_jstr(k)),
                  rh_jsonv(yyjson_obj_iter_get_val(k)));
     return rh_mapv(m);
   }
@@ -1110,7 +1135,7 @@ static inline rh_val rh_update_init(rh_val v) {
       rh_map_set_k(m, rh_i64((int64_t)idx), rh_jsonv(it));
     return rh_mapv(m);
   }
-  if (!rh_is_undef(v) && rh_unwrap(v).tag == RH_NULL) return rh_mapv(rh_map_new());
+  if (rh_is_null(v)) return rh_mapv(rh_map_new());
   return v;
 }
 
@@ -1226,9 +1251,7 @@ typedef struct {
 static struct { rh_jidx **tab; uint32_t cap, count; } rh_jidx_tab = {0};
 
 static inline unsigned long rh_hash_ptr(const void *p) {
-  uint64_t h = (uint64_t)(uintptr_t)p;
-  h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
-  return (unsigned long)h;
+  return (unsigned long)rh_mix64((uint64_t)(uintptr_t)p);
 }
 
 // the index record of container c, created empty on first use
@@ -1282,7 +1305,7 @@ static inline yyjson_val *rh_json_obj_scan(yyjson_val *o, const char *name, uint
   yyjson_obj_iter_init(o, &it);
   for (yyjson_val *k; (k = yyjson_obj_iter_next(&it));) {
     (*steps)++;
-    if (yyjson_get_len(k) == len && !memcmp(yyjson_get_str(k), name, len))
+    if (rh_str_eq(rh_jstr(k), rh_str_lit(name, len)))
       return yyjson_obj_iter_get_val(k);
   }
   return NULL;
@@ -1304,14 +1327,13 @@ static inline yyjson_val *rh_json_obj_get(yyjson_val *o, const char *name, uint3
     yyjson_obj_iter it;
     yyjson_obj_iter_init(o, &it);
     for (yyjson_val *k; (k = yyjson_obj_iter_next(&it));) {
-      const char *s = yyjson_get_str(k);
-      uint32_t l = (uint32_t)yyjson_get_len(k);
-      unsigned long h = rh_hash_str(s, l);
+      rh_str nm = rh_jstr(k);
+      unsigned long h = rh_hash_str(nm.ptr, nm.len);
       uint32_t j = (uint32_t)h & x->mask;
       for (; x->slots[j].name; j = (j + 1) & x->mask)
-        if (x->slots[j].hash == h && x->slots[j].len == l && !memcmp(x->slots[j].name, s, l)) break;
+        if (x->slots[j].hash == h && rh_str_eq(rh_str_lit(x->slots[j].name, x->slots[j].len), nm)) break;
       if (x->slots[j].name) continue; // a duplicate name: the first one stays
-      x->slots[j] = (rh_jslot){s, l, h, yyjson_obj_iter_get_val(k)};
+      x->slots[j] = (rh_jslot){nm.ptr, nm.len, h, yyjson_obj_iter_get_val(k)};
     }
   }
   unsigned long h = rh_hash_str(name, len);
@@ -1370,15 +1392,54 @@ static inline rh_val rh_get(rh_val obj, rh_val key) {
 // A borrowed JSON container is walked with yyjson's own cursor, never by
 // position: yyjson_arr_get is linear whenever the array is not flat -- and an
 // array of objects, which is the usual input shape, is not flat -- so indexing
-// each step in turn would make a single loop quadratic.
+// each step in turn would make a single loop quadratic. rh_jit is that walk;
+// rh_iter uses it for JSON, and typed loops (rh_jit_next_i / _s) directly.
+typedef struct {
+  yyjson_val *c; // the container, or NULL: no entries
+  bool arr;
+  size_t i;      // arrays: the next index
+  union {
+    yyjson_obj_iter obj;
+    yyjson_arr_iter arr;
+  } at;
+} rh_jit;
+
+// anything but an object or array, NULL included, has no entries
+static inline rh_jit rh_jit_begin(yyjson_val *c) {
+  rh_jit it;
+  memset(&it, 0, sizeof it);
+  if (c && yyjson_is_obj(c)) yyjson_obj_iter_init(c, &it.at.obj);
+  else if (c && yyjson_is_arr(c)) { yyjson_arr_iter_init(c, &it.at.arr); it.arr = true; }
+  else c = NULL;
+  it.c = c;
+  return it;
+}
+
+// the next entry: an array element and its index (*name NULL), or an object
+// member and its name node
+static inline bool rh_jit_step(rh_jit *it, yyjson_val **name, size_t *i, yyjson_val **val) {
+  if (!it->c) return false;
+  if (it->arr) {
+    yyjson_val *e = yyjson_arr_iter_next(&it->at.arr);
+    if (!e) return false;
+    *name = NULL;
+    *i = it->i++;
+    *val = e;
+    return true;
+  }
+  yyjson_val *k = yyjson_obj_iter_next(&it->at.obj);
+  if (!k) return false;
+  *name = k;
+  *val = yyjson_obj_iter_get_val(k);
+  return true;
+}
+
 typedef struct {
   rh_val obj;
-  uint32_t i, n;
-  uint32_t pos; // strings: byte offset of the next character
-  union {
-    yyjson_obj_iter obj_it;
-    yyjson_arr_iter arr_it;
-  } jit;
+  uint32_t i, n; // maps and arrays: the next entry, and how many; strings:
+                 // i is the UTF-16 index of the next character
+  uint32_t pos;  // strings: byte offset of the next character
+  rh_jit json;   // borrowed JSON containers
 } rh_iter;
 
 static inline rh_iter rh_iter_begin(rh_val v) {
@@ -1386,21 +1447,9 @@ static inline rh_iter rh_iter_begin(rh_val v) {
   memset(&it, 0, sizeof(it));
   if (v.tag == RH_JSON && yyjson_is_str(v.u.json)) v = rh_unwrap(v);
   it.obj = v;
-  if (v.tag == RH_MAP) {
-    it.n = v.u.map->count;
-  } else if (v.tag == RH_ARR) {
-    it.n = v.u.arr->count;
-  } else if (v.tag == RH_STR) {
-    it.n = v.len;
-  } else if (v.tag == RH_JSON) {
-    if (yyjson_is_obj(v.u.json)) {
-      it.n = (uint32_t)yyjson_obj_size(v.u.json);
-      yyjson_obj_iter_init(v.u.json, &it.jit.obj_it);
-    } else if (yyjson_is_arr(v.u.json)) {
-      it.n = (uint32_t)yyjson_arr_size(v.u.json);
-      yyjson_arr_iter_init(v.u.json, &it.jit.arr_it);
-    }
-  }
+  if (v.tag == RH_MAP) it.n = v.u.map->count;
+  else if (v.tag == RH_ARR) it.n = v.u.arr->count;
+  else if (v.tag == RH_JSON) it.json = rh_jit_begin(v.u.json);
   return it;
 }
 
@@ -1439,20 +1488,13 @@ static inline bool rh_iter_next(rh_iter *it, rh_val *key, rh_val *val) {
     }
     return false;
   }
-  if (it->i >= it->n) return false;
-  if (yyjson_is_obj(it->obj.u.json)) {
-    yyjson_val *k = yyjson_obj_iter_next(&it->jit.obj_it);
-    if (!k) return false;
-    // an index-like name is an integer, as it would be in a map
-    *key = rh_to_key(rh_strv(yyjson_get_str(k), (uint32_t)yyjson_get_len(k)));
-    *val = rh_jsonv(yyjson_obj_iter_get_val(k));
-  } else {
-    yyjson_val *e = yyjson_arr_iter_next(&it->jit.arr_it);
-    if (!e) return false;
-    *key = rh_i64(it->i);
-    *val = rh_jsonv(e);
-  }
-  it->i++;
+  // borrowed JSON (anything else has no entries: rh_jit is empty)
+  yyjson_val *name, *e;
+  size_t i;
+  if (!rh_jit_step(&it->json, &name, &i, &e)) return false;
+  // an index-like name is an integer, as it would be in a map
+  *key = name ? rh_to_key(rh_box_str(rh_jstr(name))) : rh_i64((int64_t)i);
+  *val = rh_jsonv(e);
   return true;
 }
 
@@ -1492,8 +1534,6 @@ static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
 // The schema is a contract: a typed read of a value that does not have its
 // type aborts (rh_schema_fail). Missing values are not violations where the
 // schema allows them; the reads take `req`, whether the value must be there.
-
-static const rh_str rh_no_str = {NULL, 0};
 
 static inline void rh_schema_fail(const char *want, yyjson_val *j) {
   fprintf(stderr, "rhyme: input does not match schema: expected %s, got %s\n", want,
@@ -1573,9 +1613,10 @@ static inline float rh_j_f32(yyjson_val *j, bool req) {
     return 0;
   }
   if (!yyjson_is_num(j)) rh_schema_fail("f32", j);
-  double d = yyjson_get_num(j);
-  if (fabs(d) > FLT_MAX) rh_schema_fail("f32", j);
-  return (float)d;
+  // rounded as Math.fround: a number past the float range rounds to infinity
+  double d = yyjson_get_num(j), f = rh_fround(d);
+  if (isinf(f) && !isinf(d)) rh_schema_fail("f32", j);
+  return (float)f;
 }
 
 static inline bool rh_j_boolean(yyjson_val *j, bool req) {
@@ -1594,7 +1635,7 @@ static inline rh_str rh_j_str(yyjson_val *j, bool req) {
     return rh_no_str;
   }
   if (!yyjson_is_str(j)) rh_schema_fail("string", j);
-  return rh_str_lit(yyjson_get_str(j), (uint32_t)yyjson_get_len(j));
+  return rh_jstr(j);
 }
 
 // rh_json_get with a typed key: a name, a string, an integer. A name in an
@@ -1605,65 +1646,39 @@ static inline yyjson_val *rh_jget(yyjson_val *j, const char *name, uint32_t len)
   return rh_json_get(j, rh_strv(name, len));
 }
 static inline yyjson_val *rh_jget_s(yyjson_val *j, rh_str k) {
-  return k.ptr ? rh_json_get(j, rh_strv(k.ptr, k.len)) : NULL;
+  return k.ptr ? rh_jget(j, k.ptr, k.len) : NULL;
 }
 static inline yyjson_val *rh_jat(yyjson_val *j, int64_t i) {
   return rh_json_get(j, rh_i64(i));
 }
 
-// Iteration over a borrowed JSON container with typed keys: _i yields the
-// key as an integer (an array index, or an object member's integer name),
-// _s as a string (a member's name, or an array index rendered). Anything but
-// a container, or NULL, has no entries.
-typedef struct {
-  yyjson_val *c;
-  size_t i;
-  yyjson_obj_iter oi;
-  yyjson_arr_iter ai;
-} rh_jit;
-
-static inline rh_jit rh_jit_begin(yyjson_val *c) {
-  rh_jit it;
-  memset(&it, 0, sizeof it);
-  if (c && yyjson_is_obj(c)) yyjson_obj_iter_init(c, &it.oi);
-  else if (c && yyjson_is_arr(c)) yyjson_arr_iter_init(c, &it.ai);
-  else c = NULL;
-  it.c = c;
-  return it;
-}
-
+// Typed loops over a borrowed JSON container (rh_jit): _i yields the key as
+// an integer (an array index, or an object member's name as a number,
+// rh_name_num), _s as a string (a member's name, or an array index rendered).
 static inline bool rh_jit_next_i(rh_jit *it, int64_t *key, yyjson_val **val) {
-  if (!it->c) return false;
-  if (yyjson_is_arr(it->c)) {
-    yyjson_val *e = yyjson_arr_iter_next(&it->ai);
-    if (!e) return false;
-    *key = (int64_t)it->i++;
-    *val = e;
+  yyjson_val *name;
+  size_t i;
+  if (!rh_jit_step(it, &name, &i, val)) return false;
+  if (!name) {
+    *key = (int64_t)i;
     return true;
   }
-  yyjson_val *k = yyjson_obj_iter_next(&it->oi);
-  if (!k) return false;
-  double d = rh_parse_num(yyjson_get_str(k), (uint32_t)yyjson_get_len(k));
-  if (!rh_is_int64(d)) rh_schema_fail("an integer key", k);
+  double d = rh_name_num(rh_jstr(name));
+  if (!rh_is_int64(d)) rh_schema_fail("an integer key", name);
   *key = (int64_t)d;
-  *val = yyjson_obj_iter_get_val(k);
   return true;
 }
 
 static inline bool rh_jit_next_s(rh_jit *it, rh_str *key, yyjson_val **val) {
-  if (!it->c) return false;
-  if (yyjson_is_arr(it->c)) {
-    yyjson_val *e = yyjson_arr_iter_next(&it->ai);
-    if (!e) return false;
-    char *s = (char *)rh_alloc(24);
-    *key = rh_str_lit(s, (uint32_t)snprintf(s, 24, "%zu", it->i++));
-    *val = e;
+  yyjson_val *name;
+  size_t i;
+  if (!rh_jit_step(it, &name, &i, val)) return false;
+  if (name) {
+    *key = rh_jstr(name);
     return true;
   }
-  yyjson_val *k = yyjson_obj_iter_next(&it->oi);
-  if (!k) return false;
-  *key = rh_str_lit(yyjson_get_str(k), (uint32_t)yyjson_get_len(k));
-  *val = yyjson_obj_iter_get_val(k);
+  char *s = (char *)rh_alloc(24);
+  *key = rh_str_lit(s, (uint32_t)snprintf(s, 24, "%zu", i));
   return true;
 }
 
@@ -1688,15 +1703,6 @@ static inline rh_str rh_unbox_str(rh_val v) {
   return rh_is_undef(v) ? rh_no_str : rh_to_string(v);
 }
 
-// concat on strings; missing if either is
-static inline rh_str rh_str_concat(rh_str a, rh_str b) {
-  if (!a.ptr || !b.ptr) return rh_no_str;
-  char *d = (char *)rh_alloc(a.len + b.len + 1);
-  memcpy(d, a.ptr, a.len);
-  memcpy(d + a.len, b.ptr, b.len);
-  d[a.len + b.len] = 0;
-  return rh_str_lit(d, a.len + b.len);
-}
 
 // ----- output: JSON.stringify -----
 
@@ -1731,8 +1737,8 @@ static inline void rh_print_map(rh_map *m) {
     if (rh_is_undef(e->val)) continue; // JSON.stringify drops undefined values
     if (!first) putchar(',');
     first = false;
-    if (e->key.tag == RH_STR) rh_print_str(rh_val_str(e->key));
-    else printf("\"%lld\"", (long long)e->key.u.i64);
+    char buf[16];
+    rh_print_str(rh_key_name(e->key, buf)); // an index rendered as its name
     putchar(':');
     rh_print_val(e->val);
   }
@@ -1752,7 +1758,7 @@ static inline void rh_print_json(yyjson_val *j) {
     while ((k = yyjson_obj_iter_next(&it))) {
       if (!first) putchar(',');
       first = false;
-      rh_print_str(rh_str_lit(yyjson_get_str(k), (uint32_t)yyjson_get_len(k)));
+      rh_print_str(rh_jstr(k));
       putchar(':');
       rh_print_json(yyjson_obj_iter_get_val(k));
     }
