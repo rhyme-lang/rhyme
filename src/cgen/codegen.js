@@ -480,7 +480,7 @@ let emitStateful1 = (q, map, insertKeyBuf) => {
       let save = currentGroupPath
       currentGroupPath = { root: i, path: [e1] }
 
-      if (e2.key == "mkTuple") {
+      if (e2.key == "record") {
         let buf = []
 
         assign(buf, sym, [e1.op], [])
@@ -547,7 +547,7 @@ let emitStateful1 = (q, map, insertKeyBuf) => {
 
       let [e0, e1, e2, e3] = q.arg
       currentGroupPath.path.push(e1)
-      if (e2.key == "mkTuple") {
+      if (e2.key == "record") {
         let buf = []
 
         assign(buf, sym, [...q.fre, e1.op], [])
@@ -973,12 +973,22 @@ let emitOrElse = (buf, q) => {
 // record becomes one C value per field rather than a single packed object --
 // this is what lets a group with a record value be laid out as one array per
 // field (see collectHashMap / addHashMapValue).
-let emitMkTuple = (buf, q) => {
+//
+// A field is reduced as an update value is (extractFlex0), so a plain field
+// arrives as a reluctant single. Where that single binds no variable, it is
+// its argument, which is emitted directly: the single's tmp is then never
+// referenced, so never emitted. A single that does bind variables is a real
+// reduction, emitted as a stateful op as before.
+let isTrivialSingle = q => q.key == "stateful" && q.op == "single" && q.mode == "reluctant" && q.bnd?.length == 0
+
+let unwrapField = q => q.key == "ref" && isTrivialSingle(assignments[q.op]) ? assignments[q.op].arg[0] : q
+
+let emitRecord = (buf, q) => {
   let schema = utils.convertToArrayOfSchema(q.schema.type)
   let res = { schema: q.schema.type, val: {}, tag: TAG.OBJECT }
   for (let i = 0; i < q.arg.length; i += 2) {
     let { name } = schema[i / 2]
-    res.val[name] = emitPath(buf, q.arg[i + 1])
+    res.val[name] = emitPath(buf, unwrapField(q.arg[i + 1]))
   }
   return res
 }
@@ -1215,8 +1225,8 @@ let emitPath = (buf, q) => {
     return emitGet(buf, q)
   } else if (q.key == "pure") {
     return emitPure(buf, q)
-  } else if (q.key == "mkTuple") {
-    return emitMkTuple(buf, q)
+  } else if (q.key == "record") {
+    return emitRecord(buf, q)
   } else {
     throw new Error("Unknown op: " + pretty(q))
   }
@@ -1409,7 +1419,11 @@ let collectRelevantStatefulInPath = (q, currentGroupPath) => {
     }
   }
 
-  if (q.arg) {
+  if (q.key == "record") {
+    // as emitRecord reads it: a trivial single field is its argument, so
+    // it is not a stateful op of the group
+    q.arg.map(x => collectRelevantStatefulInPath(unwrapField(x), currentGroupPath))
+  } else if (q.arg) {
     q.arg.map(x => collectRelevantStatefulInPath(x, currentGroupPath))
   }
 }
@@ -1542,7 +1556,7 @@ let collectNestedHashMap = (q, map, name, currentGroupPath) => {
   }
 
   currentGroupPath.path.push(e1.op)
-  if (e2.key == "mkTuple") {
+  if (e2.key == "record") {
     for (let j = 0; j < e2.arg.length; j += 2) {
       let key = e2.arg[j]
       let val = e2.arg[j + 1]
@@ -1617,7 +1631,7 @@ let collectHashMap = (q) => {
     let e1 = keyList[0]
     let e2 = valList[0]
     let currentGroupPath = { sym: i, path: [...q.fre, e1.op], keySchema }
-    if (e2.key == "mkTuple") {
+    if (e2.key == "record") {
       for (let j = 0; j < e2.arg.length; j += 2) {
         let key = e2.arg[j]
         let val = e2.arg[j + 1]
@@ -1771,6 +1785,15 @@ let emitCode = (q, ir, settings) => {
   filters = ir.filters
   assignments = ir.assignments
 
+  // A maybe record ({...}?) is nothing when it stores no field. This backend
+  // lays a record out as one C value per field and cannot represent that.
+  let checkNoMaybeRecord = e => {
+    if (e.key == "record" && e.mode == "maybe")
+      throw new Error("c backend: maybe records ({...}?) are not supported -- " + pretty(e))
+    e.arg?.forEach(checkNoMaybeRecord)
+  }
+  ;[q, ...assignments, ...filters].forEach(checkNoMaybeRecord)
+
   // Fill with default prolog
   initializeProlog()
 
@@ -1819,6 +1842,22 @@ let emitCode = (q, ir, settings) => {
 
   // Construct the prolog
   let prolog = finalizeProlog()
+
+  // A statement may depend on a tmp that no statement writes: a trivial single
+  // that emitRecord unwrapped (the reader computes its argument instead). It
+  // depends on what that argument reads, i.e. the single's own tmps.
+  let written = new Set(assignmentStms.map(e => e.writeSym))
+  let getRoot = tmp => assignmentToSym[tmp] ? getRoot(assignmentToSym[tmp]) : tmp
+  let unwrittenInputs = sym => {
+    let i = Number(sym.slice(3))
+    if (written.has(sym) || !sym.startsWith("tmp") || !isTrivialSingle(assignments[i] ?? {})) return [sym]
+    return assignments[i].tmps.map(getRoot).map(tmpSym).flatMap(unwrittenInputs)
+  }
+  let resolveDeps = ds => [...new Set(ds.flatMap(unwrittenInputs))]
+  for (let e of assignmentStms) {
+    e.deps = resolveDeps(e.deps).filter(d => d != e.writeSym)
+    if (e.rhs) e.rhs.deps = resolveDeps(e.rhs.deps)
+  }
 
   let newCodegenIR = {
     assignmentStms,

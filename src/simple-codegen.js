@@ -194,9 +194,11 @@ let codegen = (q, scope) => {
   } else if (q.key == "pure") {
     let es = q.arg.map(x => codegen(x,scope))
     return "rt.pure."+q.op+"("+es.join(",")+")"
-  } else if (q.key == "mkTuple") {
+  } else if (q.key == "record") {
     let es = q.arg.map(x => codegen(x,scope))
-    return "rt.mkTuple("+es.join(",")+")"
+    // a maybe record ({...}?) is nothing if it stores no field
+    let f = q.mode == "maybe" ? "rt.recordMaybe" : "rt.record"
+    return f+"("+es.join(",")+")"
   } else if (q.key == "hint") {
     // no-op!
     return "{}"
@@ -994,11 +996,11 @@ let quoteExpr = q => {
       if (es.length == 0) return "hint"
       else if (es.length == 1) return es[0]
       else return q.op+"("+es.join(",")+")"
-    } else if (q.key == "mkTuple") {
+    } else if (q.key == "record") {
       let es = q.arg.map(quoteExpr).filter(x => x != "hint")
       if (es.length == 0) return "hint"
       else if (es.length == 1) return es[0]
-      else return "mkTuple("+es.join(",")+")"
+      else return "record("+es.join(",")+")"
     } else if (q.key == "hint") {
       // no-op!
       return "hint"
@@ -1046,8 +1048,8 @@ let codegenCPP = q => {
       if (typing.isInteger(ty)) return "("+es.join(" "+quoteCppOp(q.op)+" ")+")"
       else return "rt_pure_"+q.op+"("+es.join(",")+")"
     }
-  } else if (q.key == "mkTuple") {
-    // no rt_pure_mkTuple in runtime/rhyme.hpp -- record literals are
+  } else if (q.key == "record") {
+    // no record op in runtime/rhyme.hpp -- record literals are
     // not supported by the legacy cpp backend
     console.error("unhandled op ", pretty(q))
     return "<?"+q.key+"?>"

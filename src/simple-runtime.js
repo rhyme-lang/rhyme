@@ -312,13 +312,24 @@ rt.singleton = (x1) => { // 'mkset'
 // empty object, not nothing -- matching the chain, whose init value is {}
 // and which therefore cannot fail (see 'Loops are Immune to Failure' in the
 // semantics draft).
-rt.mkTuple = (...arg) => {
+//
+// A field whose key is nothing is omitted too, as the chain's update stores
+// nothing for a missing key ('false' preprocesses to undefined).
+rt.record = (...arg) => {
   let res = {}
   for (let i = 0; i < arg.length; i += 2) {
-    if (arg[i + 1] === undefined) continue
+    if (arg[i] === undefined || arg[i + 1] === undefined) continue
     res[arg[i]] = arg[i + 1]
   }
   return res
+}
+
+// A maybe record {...}?: its chain starts from nothing instead of {}, and the
+// first stored field creates the object (rt.stateful.update). So a record
+// that stores no field is nothing.
+rt.recordMaybe = (...arg) => {
+  let res = rt.record(...arg)
+  return Object.keys(res).length == 0 ? undefined : res
 }
 
 // stateful operations (reducers)

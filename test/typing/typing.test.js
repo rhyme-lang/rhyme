@@ -256,10 +256,10 @@ test("stateful-maybe-nothing", () => {
     expect(propsOf("first(one.x)")).not.toContain(props.nothing)
 })
 
-test("mktuple-number-key", () => {
+test("record-number-key", () => {
     // a record field is named by its key's value, also for a number key
     let schema = typing.parseType`{data: {x: u32}}`
-    let func = compileCrossCheck(rh`{0: data.x}`, { schema, mkTuple: true })
+    let func = compileCrossCheck(rh`{0: data.x}`, { schema, record: true })
     let type = func.explain2.resultType.type
     expect(type.objKey).toBe("0")
     expect(type.objValue).toBe(types.u32)
@@ -448,8 +448,8 @@ test("optional-field-producers", () => {
     }
     // a record field whose value may be missing is optional; the record is
     // always there -- for both encodings of a record
-    for (let mkTuple of [false, true]) {
-        let res = compile(rh([`{*A: {a: ${maybe}, b: data.*A.s}}`]), {schema, mkTuple}).explain.resultType
+    for (let record of [false, true]) {
+        let res = compile(rh([`{*A: {a: ${maybe}, b: data.*A.s}}`]), {schema, record}).explain.resultType
         expect(res.props).toEqual([])
         expect(typing.isOptionalField(res.type)).toBe(false)
         expect(typing.isOptionalField(fieldOf(res.type.objValue, "a"))).toBe(true)

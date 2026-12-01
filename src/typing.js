@@ -910,7 +910,7 @@ let _validateIRQuery = (schema, varMap, q) => {
             throw new Error("Unable to perform get operation on non-object type: " + prettyType(t1) + "\nReceived from query: " + pretty(q.arg[0]))
         }
         return performObjectGet(tup1, keyTupOf(q.arg[1], tup2))
-    } else if (q.key === "mkTuple") {
+    } else if (q.key === "record") {
         // Constant-key record construction: the encoding of an 'update' chain
         // {}{k1 -> v1}{k2 -> v2}..., so it must report what that chain reports.
         // A field whose value is nothing is simply omitted, so it is an
@@ -922,7 +922,7 @@ let _validateIRQuery = (schema, varMap, q) => {
             let argTup2 = validateIRQuery(schema, varMap, q.arg[i + 1])
 
             // Keys are constants (see preprocess), so name the field by the
-            // key's value, as rt.mkTuple does -- its type is not a string for
+            // key's value, as rt.record does -- its type is not a string for
             // a number key.
             res[q.arg[i].op] = argTup2
             tupProps = union(tupProps, intersect(union(argTup1.props, argTup2.props), errorSet))
@@ -1758,7 +1758,7 @@ let convertAST = (schema, q, dontConvertVar = false) => {
         return q
     } else if (q.key == "hint") {
         throw new Error("Unknown.")
-    } else if (q.key == "mkTuple") {
+    } else if (q.key == "record") {
         q.arg = q.arg.map($convertAST)
         return q
     } else if (q.key == "pure") {

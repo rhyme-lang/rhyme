@@ -68,9 +68,9 @@ let pretty = q => {
   } else if (q.key == "pure") {
     let es = q.arg.map(pretty)
     return q.op + "(" + es.join(", ") + ")"
-  } else if (q.key == "mkTuple") {
+  } else if (q.key == "record") {
     let es = q.arg.map(pretty)
-    return "mkTuple(" + es.join(", ") + ")"
+    return "record" + (q.mode == "maybe" ? "?" : "") + "(" + es.join(", ") + ")"
   } else if (q.key == "hint") {
     let es = q.arg.map(pretty)
     return q.op + "(" + es.join(", ") + ")"

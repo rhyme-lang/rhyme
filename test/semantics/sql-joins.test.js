@@ -269,7 +269,7 @@ test("fullOuterJoin2", () => {
     orderDesc: (${ordersMap}.*A? || .orderDefault).*.description
   }]`
 
-  // Needs mkTuple, which is off by default. Desugaring these record literals
+  // Needs the record setting, which is off by default. Desugaring these record literals
   // into update chains produces temporaries the filter-ordering solver cannot
   // schedule -- it reports "no suitable generator for variable *A" and then
   // emits a duplicate `let gen13`. The outer-join disjunction is what makes
@@ -277,7 +277,7 @@ test("fullOuterJoin2", () => {
   //
   // Every generator of *A here is 'maybe'. (newCodegen could not express this
   // union domain and would drop the three outer rows; opt-loopgen handles it.)
-  let func = compileC2CrossCheck(phase2, { mkTuple: true })
+  let func = compileC2CrossCheck(phase2, { record: true })
   let res = func({
     orders,
     customers,

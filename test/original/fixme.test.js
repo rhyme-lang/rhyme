@@ -312,7 +312,7 @@ test("aggregateAsKey_encoded", () => {
 //
 // These used to pass because rt.pure.mkTuple had a special case returning
 // 'undefined' for an all-nothing record, which made the enclosing update skip
-// the key. That special case was removed: it made the mkTuple encoding of a
+// the key. That special case was removed: it made the record encoding (then mkTuple) of a
 // constant-key record disagree with the update chain it is supposed to encode
 // (the chain starts from {} and cannot fail), so a query's meaning depended
 // on whether the optimization had fired.
@@ -332,7 +332,7 @@ test("aggregateAsKey_encoded", () => {
 //     it needs: ops.special["group?"] (commented out at shared.js:22-23), the
 //     '?'-stripping in extract0 extended past 'stateful' (simple-eval.js:189),
 //     a mode check at the five init sites that hardcode '|| q.key == "update"',
-//     a matching maybe for mkTuple, and surface syntax -- '?' currently
+//     a matching maybe for the record node, and surface syntax -- '?' currently
 //     attaches to an identifier or a get, and these queries are plain JS
 //     objects with nowhere to put it.
 

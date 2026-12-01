@@ -141,8 +141,10 @@ let preproc = q => {
     // An all-constant-key record can be built in one step instead of as a
     // chain of updates. The two must stay observationally equal, so this is
     // a switch, not a semantic choice.
-    if (settings.mkTuple && q.xxparam.length > 0 && constKeys)
-      return { key: "mkTuple", arg }
+    // A maybe record ({...}?) starts from nothing rather than {}, as its
+    // update chain does; the mode carries that.
+    if (settings.record && q.xxparam.length > 0 && constKeys)
+      return q.xxkey == "object?" ? { key: "record", mode: "maybe", arg } : { key: "record", arg }
     return res
   } else if (q.xxkey) {
     // if 'update .. ident ..', convert ident to input ref?

@@ -134,8 +134,8 @@ test("testPathGroup2", () => {
 // (paths A and B are leaves). That is a bug, not the intended behaviour; the
 // fixme versions assert the actual output and spell out the two candidate
 // fixes. They passed here only because rt.pure.mkTuple had a special case
-// returning 'undefined' for an all-nothing record, which made the mkTuple
-// encoding of a constant-key record disagree with the update chain it is
+// returning 'undefined' for an all-nothing record, which made the record
+// encoding (then mkTuple) of a constant-key record disagree with the update chain it is
 // supposed to encode. Kept below, commented out, for when that is resolved.
 
 // test("testPathGroup3", () => {

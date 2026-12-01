@@ -324,7 +324,7 @@ let emitHashMapValueInit = (buf, map, name, schema, defined, sorted, prolog0) =>
 }
 
 // Create a dynamic (self-managed) value column: one yyjson_val per key slot, used when a
-// chained-update value is heterogeneously typed (mkTuple disabled). The slot is read with
+// chained-update value is heterogeneously typed (record setting off). The slot is read with
 // json.convertJSONTo and written with json.wrapJSON on the address of the slot.
 // NOTE: the array holds yyjson_val *by value*, so accessing slot keyPos must take its
 // address (&arr[keyPos]); the consumer (getValueAtIdx) should emit `&` for res.dynamic values.

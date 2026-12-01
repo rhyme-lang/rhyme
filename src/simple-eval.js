@@ -23,7 +23,7 @@ let defaultSettings = {
   // Off by default: an all-constant-key record then desugars to a chain of
   // stateful updates rather than a single pure node. The original C backend
   // needs the pure node and opts back in below.
-  mkTuple: false,
+  record: false,
 
   // analysis and extraction -- simple-eval.js
   altInfer: false,
@@ -72,13 +72,13 @@ let reset = (userSettings) => {
 
   checkBackend(settings.backend)
 
-  // The original C backend (cgen.generateC, shared by "c" and "cuda") has no
-  // rt_pure_mkTuple and builds record literals from the pure node directly, so
-  // it needs mkTuple even though the default is off. An explicit setting still
+  // The original C backend (cgen.generateC, shared by "c" and "cuda") builds
+  // record literals from the record node directly, one C value per field, so
+  // it needs the record setting even though the default is off. An explicit setting still
   // wins -- this only supplies a different default.
-  if (userSettings?.mkTuple === undefined &&
+  if (userSettings?.record === undefined &&
       (settings.backend == "c" || settings.backend == "cuda"))
-    settings.mkTuple = true
+    settings.record = true
 
   prefixes = []
   path = []
@@ -128,10 +128,10 @@ let canonicalVarName = (e1, isCorrelatedGroupKey) => {
 }
 
 let extractFlex0 = q => {
-  if (q.key == "mkTuple") {
+  // if (q.key == "record") {
     // return { key:"stateful", op: "single", mode: "reluctant", arg:[{ ...q, arg: q.arg.map(extractFlex0) }], schema: q.schema }
-    return { ...q, arg: q.arg.map((e, i) => i % 2 == 0 ? extract0(e) : extractFlex0(e)), schema: q.schema }
-  } else if (q.key == "stateful" || q.key == "group" || q.key == "update") // prefix?
+    
+  if (q.key == "stateful" || q.key == "group" || q.key == "update" || q.key == "record") // prefix?
     return extract0(q)
   else
     return extract0({ key:"stateful", op: "single", mode: "reluctant", arg:[q], schema: q.schema })
@@ -146,6 +146,11 @@ let extractKey0 = q => {
 
 
 let extract0 = q => {
+  // A record's fields are the values of its update chain wherever the record
+  // stands, so they are reduced (extractFlex0) here too, not only as the value
+  // of an enclosing update -- e.g. sum({a: data.*.value}.a) reduces the field.
+  if (q.key == "record")
+    return { ...q, arg: q.arg.map((e, i) => i % 2 == 0 ? extract0(e) : extractFlex0(e)), schema: q.schema }
   if (q.key == "var") {
     if (q.op == "*") throw new Error("cannot support free-standing *")
     return q
@@ -421,7 +426,7 @@ let inferDims = q => {
     q.vars = [q.op]
     q.mind = [q.op]
     q.dims = [q.op]
-  } else if (q.key == "get" || q.key == "pure" || q.key == "mkTuple" || q.key == "hint" || q.key == "mkset" || q.key == "loadInput") {
+  } else if (q.key == "get" || q.key == "pure" || q.key == "record" || q.key == "hint" || q.key == "mkset" || q.key == "loadInput") {
     let es = q.arg.map(inferDims)
     q.vars = unique(es.flatMap(x => x.vars))
     q.mind = unique(es.flatMap(x => x.mind))
@@ -497,7 +502,7 @@ let inferBound = out => q => {
     q.bnd = []
   } else if (q.key == "var") {
     q.bnd = []
-  } else if (q.key == "get" || q.key == "pure" || q.key == "mkTuple" || q.key == "hint" || q.key == "mkset" || q.key == "loadInput") {
+  } else if (q.key == "get" || q.key == "pure" || q.key == "record" || q.key == "hint" || q.key == "mkset" || q.key == "loadInput") {
     let es = q.arg.map(inferBound(out))
     q.bnd = []
   } else if (q.key == "stateful" || q.key == "prefix") {
@@ -549,7 +554,7 @@ let inferFree = out => q => {
     // check that variables are always defined -- currently not for K vars
     console.assert(subset([q.op], out))
     q.fre = [q.op]
-  } else if (q.key == "get" || q.key == "pure" || q.key == "mkTuple" || q.key == "hint" || q.key == "mkset" || q.key == "loadInput") {
+  } else if (q.key == "get" || q.key == "pure" || q.key == "record" || q.key == "hint" || q.key == "mkset" || q.key == "loadInput") {
     let es = q.arg.map(inferFree(out))
     q.fre = unique(es.flatMap(x => x.fre))
   } else if (q.key == "stateful" || q.key == "prefix") {
@@ -669,7 +674,7 @@ let deno = q => k => {
     let {out} = k({vars:[q.op],dims:[q.op]})
     q.real = [q.op]
     return pretty(q)
-  } else if (q.key == "get" || q.key == "pure" || q.key == "mkTuple") {
+  } else if (q.key == "get" || q.key == "pure" || q.key == "record") {
     console.assert(q.arg.length == 2)
     let [e1,e2] = q.arg
     let r1 = deno(e1)(v1 => { // todo: support multiple?
