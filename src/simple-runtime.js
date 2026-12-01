@@ -558,6 +558,33 @@ rt.entries = function* (root) {
   // return Object.entries(root ?? {})
 }
 
+// Keys in the type of the variable they bind. JS iterates object names and
+// array indices as strings; a loop whose variable is typed as a number takes
+// each key back as a number (codegen picks these from the var's type, see
+// keyNumVar in simple-codegen.js). Equality stays by name: obj[1] is
+// obj["1"], so the number reads and writes the same entries as the name.
+
+// A key name as a number. A name that spells none can only come from input
+// that violates its schema: an error, as in the C backend (rh_jit_next_i).
+rt.keyNum = k => {
+  let n = Number(k)
+  if (k === "" || Number.isNaN(n))
+    throw new Error("schema violation: key " + JSON.stringify(k) + " is not a number")
+  return n
+}
+
+rt.entriesNum = function* (root) {
+  for (let key in root) {
+    if (root[key] === undefined) continue
+    yield [rt.keyNum(key), root[key]]
+  }
+}
+
+// the names of root, as numbers (for..in over a projection temp)
+rt.keysNum = function* (root) {
+  for (let key in root) yield rt.keyNum(key)
+}
+
 rt.has = (root, key) => {
   return (key in (root ?? {}))
 }

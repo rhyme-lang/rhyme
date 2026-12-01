@@ -1960,7 +1960,9 @@ let inferVarTypes = (varMap, schema) => {
     }
 }
 
-typing.validateIR = (schema, q, convert = true) => {
+// varTypes, if given, receives the type of every variable, as {type, props}
+// by name: the backends read it (e.g. to bind a number-typed key as a number).
+typing.validateIR = (schema, q, convert = true, varTypes = {}) => {
     if (schema === undefined)
         return undefined
     schema = typing.parseType(schema)
@@ -1969,6 +1971,8 @@ typing.validateIR = (schema, q, convert = true) => {
 
     findVariables(q, varMap)
     inferVarTypes(varMap, schema)
+    for (let v in varMap)
+        varTypes[v] = varMap[v].varTup
 
     validateIRQuery(schema, varMap, q)
     if (!convert) return q

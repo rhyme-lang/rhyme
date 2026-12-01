@@ -63,6 +63,7 @@ let prefixes      // canonicalize * for every prefix, e.g., data.* (preproc)
 let path          // current grouping path variables (extract)
 
 let vars          // deps var->var, var->tmp
+let varTypes      // var -> its type, as the type checker inferred it
 let hints
 let filters
 let assignments
@@ -84,6 +85,7 @@ let reset = (userSettings) => {
   path = []
 
   vars = {}
+  varTypes = {}
   hints = []
   filters = []
   assignments = []
@@ -963,7 +965,7 @@ let compile = (q,userSettings={}) => {
 
   // Perform type checking, and modify ast to include types.
   if(settings.schema) {
-    q = typing.validateIR(settings.schema, q, settings.typeConversions);
+    q = typing.validateIR(settings.schema, q, settings.typeConversions, varTypes);
   }
 
   // ---- middle tier, imperative form ----
@@ -1008,6 +1010,7 @@ let compile = (q,userSettings={}) => {
     prefixes,
     path,
     vars,
+    varTypes,
     hints,
     filters,
     assignments

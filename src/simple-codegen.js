@@ -16,6 +16,7 @@ let prefixes      // canonicalize * for every prefix, e.g., data.* (preproc)
 let path          // current grouping path variables (extract)
 
 let vars          // deps var->var, var->tmp
+let varTypes      // var -> its type (typing.validateIR)
 let hints
 let filters
 let assignments
@@ -27,6 +28,7 @@ exports.setCodegenState = st => {
   prefixes = st.prefixes
   path = st.path
   vars = st.vars
+  varTypes = st.varTypes
   hints = st.hints
   filters = st.filters
   assignments = st.assignments
@@ -105,6 +107,23 @@ let quoteVar = s => {
   if (c) return quoteConst(c)
   else return s.replaceAll("*", "x")
 }
+
+// A var whose type is a number binds its keys as numbers: JS iterates names,
+// so every loop that binds a var from a collection's keys converts them
+// (rt.entriesNum, rt.keysNum). Untyped and string vars keep the name.
+let keyNumVar = v => {
+  let t = varTypes?.[v]?.type
+  if (!t || isDeepVarStr(v)) return false
+  return !typing.isUnknown(t) && !typing.isNever(t) && typing.isNumber(t)
+}
+
+// for (let [v, gen] of <entries>(g)) -- the entries of g, keyed as v's type
+let entriesOf = (v, g) => (keyNumVar(v) ? "rt.entriesNum(" : "rt.entries(") + g + ")"
+
+// head of a loop binding v to the keys of g
+let forKeysOf = (v, g) => keyNumVar(v)
+  ? "for (let "+quoteVar(v)+" of rt.keysNum("+g+")) {"
+  : "for (let "+quoteVar(v)+" in "+g+") {"
 
 let quoteIndex = s => "?.["+s+"]"
 
@@ -340,7 +359,7 @@ let emitFilters1 = (scope, free, bnd, ext, careAboutOrderingAndMultiplicity) => 
         prefix += "["+quoteVar(x)+"_key]"
         closing = "})\n"+closing
       } else {
-        buf.push("for (let "+quoteVar(x)+" in "+prefix+") {")
+        buf.push(forKeysOf(x, prefix))
         prefix += "["+quoteVar(x)+"]"
         closing = "}\n"+closing
       }
@@ -552,7 +571,7 @@ let emitFilters2 = (scope, trueFree, iter, enabled = [], domains = []) => (buf, 
         buf.push("rt.deepForInTemp("+codegen(g1,scopeg1)+", ("+x+"_key, "+x+") => {")
         closing = "})\n"+closing
       } else if (!seen[v1]) {
-        buf.push("for (let "+x+" in "+codegen(g1,scopeg1)+") {")
+        buf.push(forKeysOf(v1, codegen(g1,scopeg1)))
         closing = "}\n"+closing
       } else {
         let k = isDeepVarStr(v1) ? "rt.encodeTemp("+x+")" : x
@@ -565,7 +584,7 @@ let emitFilters2 = (scope, trueFree, iter, enabled = [], domains = []) => (buf, 
       }
     } else { // ok, just emit current
       if (!seen[v1]) {
-        buf.push("for (let ["+quoteVar(v1)+", gen"+i+"] of rt.entries("+codegen(g1,scopeg1)+")) {")
+        buf.push("for (let ["+quoteVar(v1)+", gen"+i+"] of "+entriesOf(v1, codegen(g1,scopeg1))+") {")
       //   buf.push("for (let "+quoteVar(v1)+" in "+codegen(g1,scopeg1)+") {")
       //   buf.push("let gen"+i+" = "+codegen(f,scopef))
         closing = "}\n"+closing
@@ -743,7 +762,7 @@ let emitStmListLowLevel = (q, scope) => {
             emitStmListLowLevel(stm.body, scope1)
             buf.push("}")
           } else {
-            buf.push("for (let ["+quoteVar(v1)+", gen"+i+"] of rt.entries("+codegen(g1,scopeg1)+")) {")
+            buf.push("for (let ["+quoteVar(v1)+", gen"+i+"] of "+entriesOf(v1, codegen(g1,scopeg1))+") {")
             scope1.vars.push(v1)
             scope1.filters.push(i)
             emitStmListLowLevel(stm.body, scope1)
@@ -816,7 +835,7 @@ let emitStmListLowLevel = (q, scope) => {
           emitStmListLowLevel(stm.body, scope1)
           buf.push("})")
       } else {
-          buf.push("for (let "+quoteVar(x)+" in "+codegen(prefix,scopeg1)+") {")
+          buf.push(forKeysOf(x, codegen(prefix,scopeg1)))
           scope1.vars.push(x)
           // scope1.filters.push(i)
           emitStmListLowLevel(stm.body, scope1)
@@ -840,7 +859,7 @@ let emitStmListLowLevel = (q, scope) => {
           prefix += "["+quoteVar(x)+"_key]"
           closing = "})\n"+closing
         } else {
-          buf.push("for (let "+quoteVar(x)+" in "+prefix+") {")
+          buf.push(forKeysOf(x, prefix))
           prefix += "["+quoteVar(x)+"]"
           closing = "}\n"+closing
         }
@@ -1564,6 +1583,7 @@ let translateToNewCodegen = q => {
 
 exports.initRequired = initRequired
 exports.updateKeys = updateKeys
+exports.keyNumVar = keyNumVar
 
 exports.pretty = pretty
 
