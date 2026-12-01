@@ -53,9 +53,8 @@ const { pretty } = require("./prettyprint")
 const { REPR, value, unionDeps, asBoxed, cDeclType, presentOf, cConst } = require("./cnew/value")
 const { cTypes, cTypeOf, isNumberType, isIntegerType, boxClass, unboxedType, mayBeMissing } = require("./cnew/types")
 const { planStorage } = require("./cnew/storage")
-// helpers shared with the js emitter. Required lazily: simple-codegen.js
-// requires rhyme.js, which requires simple-eval.js, which requires this file.
-let shared = () => require("./simple-codegen")
+// helpers shared with the js emitter
+const { initRequired, isFresh, constForVar, updateKeys } = require("./simple-codegen")
 const { c } = require("./cgen/c-emitter")
 const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
 
@@ -248,8 +247,8 @@ let killsOf = stm => {
     case "init": case "update": {
       let [lhs, q] = stm.arg
       // an object update that may mutate a map another tmp also reaches
-      let alias = q.key == "update" && !shared().isFresh(q.arg[0]) &&
-        (q.mode == "inplace" || q.arg[1].vars.length > 1)
+      let alias = q.key == "update" && !isFresh(q.arg[0]) &&
+        (q.mode == "inplace" || updateKeys(q).length > 1)
       return [alias ? HEAP : tmpSym(lhs.op)]
     }
     default: return (stm.body ?? []).flatMap(killsOf)
@@ -578,7 +577,7 @@ let emitConst = (q, scope) => {
 // The constant a var is folded to, or undefined. Same truthiness test as
 // quoteVar and emitStmListLowLevel, so a var is folded here exactly when the
 // loop that would bind it is skipped.
-let foldedConst = s => settings.constantFold ? shared().constForVar(filters, s) : undefined
+let foldedConst = s => settings.constantFold ? constForVar(filters, s) : undefined
 
 // var: the value the enclosing loop bound it to (see emitFor), or its folded
 // constant
@@ -779,7 +778,7 @@ let emitInitValue = (q, scope) => {
     // the copy matters: the same e0 seeds this slot for every value of the
     // keys outside its own path, and they must not share one map
     let e0 = emitBoxed(q.arg[0], scope).expr
-    return value.boxed(q.mode == "inplace" || shared().isFresh(q.arg[0]) ? e0 : c.call("rh_update_init", e0))
+    return value.boxed(q.mode == "inplace" || isFresh(q.arg[0]) ? e0 : c.call("rh_update_init", e0))
   }
   throw new Error("c-new: unexpected init " + pretty(q))
 }
@@ -824,7 +823,7 @@ let emitUpdateValue = (q, cur, scope) => {
 let isScalarTmp = i => storage[i].storage == "scalar"
 
 // does the state of tmp i need a presence flag?
-let hasFlag = i => storage[i].value != "string" && (!shared().initRequired(assignments[i]) || assignments[i].op == "all")
+let hasFlag = i => storage[i].value != "string" && (!initRequired(assignments[i]) || assignments[i].op == "all")
 
 // the state of a scalar tmp, as a value
 let scalarTmpValue = i => {
@@ -1040,7 +1039,8 @@ let emitIf = (stm, scope) => {
 }
 
 // the slot tmp<i>[fre..., extra...], NULL if the walk bails (an undefined key
-// or a non-object on the way).
+// or a non-object on the way). extra: the update's own keys (updateKeys), as
+// key expressions -- a var or a constant.
 //
 // Only the update store can see NULL. Init and fold paths are the tmp's own
 // fre: every key is a bound var, never undefined, and every level above the
@@ -1048,7 +1048,8 @@ let emitIf = (stm, scope) => {
 // as rt.init / rt.update do.
 let emitSlot = (stm, scope, extra = []) => {
   let [lhs, q] = stm.arg
-  let keys = [...q.fre, ...extra].map(v => asBoxed(emitVarName(v, scope)).expr)
+  let keys = [...q.fre.map(v => emitVarName(v, scope)), ...extra.map(k => emitExpr(k, scope))]
+    .map(x => asBoxed(x).expr)
   return c.call("rh_slot", c.addr(tmpSym(lhs.op)), cKeys(keys))
 }
 
@@ -1089,7 +1090,7 @@ let emitUpdateStm = (stm, scope) => {
     let v = bind(scope, asBoxed(emitExpr(q.arg[2], scope)))
     ifPresent(buf, presentOf(v), buf => {
       let slot = newName(scope.ctx, "p")
-      c.declarePtr(buf)("rh_val", slot, emitSlot(stm, childScope(scope), q.arg[1].vars))
+      c.declarePtr(buf)("rh_val", slot, emitSlot(stm, childScope(scope), updateKeys(q)))
       c.if(buf)(slot, buf => {
         c.stmt(buf)(c.assign(c.deref(slot), v.expr))
       })
