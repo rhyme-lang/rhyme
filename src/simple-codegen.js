@@ -64,7 +64,10 @@ let isFresh = q => {
 }
 
 
-let resolveConstForVar = s => {
+// The constant var s is bound to, when every filter for it is
+// mkset(const); undefined otherwise. Over the given filters, so that the C
+// backend (c-codegen.js) shares it.
+let constForVar = (filters, s) => {
   let c
   for (let i in filters) {
     let f = filters[i]
@@ -79,6 +82,8 @@ let resolveConstForVar = s => {
   }
   return c
 }
+
+let resolveConstForVar = s => constForVar(filters, s)
 
 // The key of an update q, as the list of keys of the path it stores at below
 // its slot. q.arg[1] is one of:
@@ -1582,6 +1587,8 @@ let translateToNewCodegen = q => {
 
 
 exports.initRequired = initRequired
+exports.isFresh = isFresh
+exports.constForVar = constForVar
 exports.updateKeys = updateKeys
 exports.keyNumVar = keyNumVar
 

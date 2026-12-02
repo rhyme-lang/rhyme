@@ -31,8 +31,10 @@ const { union, same } = sets
 //                                       a driver for JS backend
 //
 //   gens[v]   = [filter index, ...]   first drives the loop, rest guard it
-//   stmts[i]  = { tmp, key, q, fre, bnd, ext, loops, tmps, project }
-//     tmp     which tmp variable it writes to
+//   stmts[i]  = { tmp, at, key, q, fre, bnd, ext, loops, tmps, project }
+//     tmp     which assignment it is: what readers wait for
+//     at      which tmp variable it writes to: tmp, or another tmp the
+//             optimizer stored it in (q.dest, optimizer.elimCopies)
 //     key     the statement key. (init, update, etc.)
 //     loops   the loops it must sit inside, union(fre, bnd)
 //     tmps    the tmps it depends on, from q.tmps
@@ -100,18 +102,30 @@ let buildStatements = (gens) => {
     let q = assignments[i]
     let tmp = Number(i)
 
+    // is it going to be assigned to somewhere else? if so, write to that
+    // tmp directly, with the expected path (scheduling still goes by tmp)
+    let at = tmp
+    if (q.dest) {
+      at = q.dest.tmp
+      q = { ...q, fre: q.dest.path }
+    }
+
+    // a copy whose aggregate is stored in its place (q.elimUpdate) has its
+    // init only, which waits for the aggregate: readers of the copy wait for
+    // its last write
     if (initRequired(q))
       stmts.push({
-        tmp, key: "init", q,
+        tmp, at, key: "init", q,
         fre: q.fre, bnd: [], ext: q.extInit,
         loops: q.fre,
-        tmps: q.key == "update" ? q.arg[0].tmps : [],
+        tmps: q.elimUpdate ? q.tmps : q.key == "update" ? q.arg[0].tmps : [],
         project: union(q.fre, q.extInit).some(v => allMaybe(gens, v)),
       })
+    if (q.elimUpdate) continue
 
     let loops = union(q.fre, q.bnd)
     stmts.push({
-      tmp, key: "update", q,
+      tmp, at, key: "update", q,
       fre: q.fre, bnd: q.bnd, ext: q.ext,
       loops,
       tmps: q.tmps,
@@ -234,7 +248,7 @@ let schedule = (gens, stmts) => {
 
   let emitStmt = (t, buf) => {
     let s = stmts[t]
-    let node = { key: s.key, arg: [{ key: "ref", op: s.tmp }, s.q] }
+    let node = { key: s.key, arg: [{ key: "ref", op: s.at }, s.q] }
     if (s.project) {
       // reuse the projection emitter: PROJECT the iteration space into a temp,
       // then TRAVERSE it, so the body runs once per distinct key

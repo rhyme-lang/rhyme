@@ -537,6 +537,129 @@ optimizer.loopsConsolidate = (q, vars) => {
     return q;
 };
 
+// ----- copy elimination (elimCopies) -----
+//
+// An update that only copies an aggregate, key by key, into a fresh object:
+//
+//   tmp0[K0] = sum(gen0[value])
+//   tmp1[]   = {}{ K0: tmp0[K0] } / gen1
+//
+// tmp1 ends up equal to tmp0 itself, built in extra loop passes. Instead, the
+// aggregate is stored where the copy would put it -- tmp0's slot tmp0[K0]
+// lives at tmp1[K0] -- and the copy keeps only its init (so that no rows
+// still give {}):
+//
+//   tmp0.dest = { tmp: 1, path: [K0] }    tmp1.elimUpdate = true
+//
+// No expression changes: readers of tmp0 and tmp1 stay as they are, and the
+// backends read and write tmp0 through its dest, and emit tmp1's init but
+// not its update. Applied in index order,
+// which extract2 makes inner-first, nested copies collapse onto the
+// outermost result: {K1: {K2: sum}} stores the sum at tmp2[K1][K2].
+//
+// The pass marks the IR -- `dest` and `elimUpdate` -- and reports what it did
+// and why other candidates were refused; the loopgens (simple-loopgen,
+// opt-loopgen) act on the marks. Every update whose value is a
+// ref is a candidate. The copy C = {}{ K...: A[...] } is eliminated when:
+//
+//   1. C is a plain update (not inplace) of the fresh constant {}
+//   2. every key of C is a var -- not a constant, a deep var or a var
+//      constant folding replaces
+//   3. C's value is exactly a ref to A
+//   4. A's free vars are C's free vars and keys: both nests iterate the same
+//      generators (filters belong to vars), so the same keys, in the same
+//      order
+//   5. A is defined at every key it holds: a reducer with an init (not all,
+//      not maybe mode), or an update of an object. Otherwise A holds
+//      undefined-valued keys the copy would omit.
+//   6. no var involved has a maybe filter (outer joins, data.*A?)
+//   7. no aliasing: C's value is A's only read, nothing extends A, and
+//      nothing extends C in place or more than one level deep
+
+const { initRequired, updateKeys, constForVar } = require("./simple-codegen")
+
+let isDeepVar = s => s.startsWith("**")
+
+// every ref to tmp i in q, counting a shared node once per path to it
+let countRefs = (q, i) => {
+    if (!q || typeof q != "object") return 0
+    let n = q.key == "ref" && q.op == i ? 1 : 0
+    for (let e of q.arg ?? []) n += countRefs(e, i)
+    return n
+}
+
+let sameSet = (a, b) => a.length == b.length && a.every(x => b.includes(x))
+
+// Why the copy at index c cannot be eliminated, or undefined if it can.
+let copyRefusal = (ir, c) => {
+    let { assignments, filters, vars, q, settings } = ir
+    let C = assignments[c]
+    let [base, , value] = C.arg
+    if (C.mode == "inplace") return "inplace update"
+    if (base.key != "const" || typeof base.op != "object" || base.op === null || Object.keys(base.op).length)
+        return "base is not a fresh {}"
+    let keys = updateKeys(C)
+    for (let k of keys) {
+        if (k.key != "var") return "constant key"
+        if (isDeepVar(k.op)) return "deep var key " + k.op
+        if (settings.constantFold && constForVar(filters, k.op) !== undefined) return "key " + k.op + " is constant folded"
+    }
+    if (value.key != "ref") return "value is not a ref"
+    let a = value.op
+    let A = assignments[a]
+    if (!sameSet(A.fre, [...C.fre, ...keys.map(k => k.op)]))
+        return `keys differ: tmp${a}[${A.fre}] stored at [${[...C.fre, ...keys.map(k => k.op)]}]`
+    let defined = A.key == "update" ? !(A.arg[0].key == "const" && A.arg[0].op === undefined)
+        : initRequired(A) && A.op != "all"
+    if (!defined) return `tmp${a} = ${A.op ?? A.key}${A.mode == "maybe" ? "?" : ""} may be undefined`
+    let involved = [...C.fre, ...keys.map(k => k.op), ...A.bnd]
+    involved = [...new Set([...involved, ...involved.flatMap(v => vars[v]?.vars ?? [])])]
+    let maybe = filters.find(f => f.mode == "maybe" && involved.includes(f.arg[1].op))
+    if (maybe) return "maybe generator for " + maybe.arg[1].op
+    let reads = countRefs(q, a) + filters.reduce((n, f) => n + countRefs(f, a), 0) +
+        assignments.reduce((n, x) => n + countRefs(x, a), 0)
+    if (reads != 1) return `tmp${a} has ${reads} reads`
+    for (let X of assignments) {
+        if (X.key != "update" || X.arg[0].key != "ref") continue
+        if (X.arg[0].op == a) return `tmp${a} is extended`
+        if (X.arg[0].op == c && (X.mode == "inplace" || updateKeys(X).length > 1))
+            return `tmp${c} is extended in place or below one level`
+    }
+}
+
+// The pass. ir: { assignments, filters, vars, q, settings }. Sets
+// A.dest = { tmp, path } (path: the var names of the slot, outermost
+// first) on each eliminated copy's aggregate and C.elimUpdate = true on the
+// copy (its update is dropped, its init kept), and returns a report: the
+// dests, the copies whose update is eliminated, and each refused candidate
+// with its reason.
+optimizer.elimCopies = (ir) => {
+    let { assignments } = ir
+    let report = { dests: [], refused: [] }
+    assignments.forEach((C, c) => {
+        if (C.key != "update" || C.arg[2].key != "ref") return
+        let refusalReason = copyRefusal(ir, c)
+        if (refusalReason) {
+            report.refused.push({ tmp: c, reason: refusalReason })
+            return
+        }
+        let a = C.arg[2].op
+        let A = assignments[a]
+        A.dest = { tmp: c, path: [...C.fre, ...updateKeys(C).map(k => k.op)] }
+        C.elimUpdate = true
+        // what A held stored is now below C's slot: re-root it
+        for (let X of assignments)
+            if (X.dest && X.dest.tmp == a && X !== A)
+                X.dest = { tmp: c, path: [...A.dest.path, ...X.dest.path.slice(A.fre.length)] }
+    })
+    assignments.forEach((X, i) => {
+        if (X.dest) report.dests.push({ tmp: i, at: `tmp${X.dest.tmp}[${X.dest.path.join("][")}]` })
+    })
+    report.elimUpdate = assignments.flatMap((X, i) => X.elimUpdate ? [i] : [])
+    return report
+}
+
+
 /*
  TODO: 
  - Eta Reduction

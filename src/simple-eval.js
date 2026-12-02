@@ -39,6 +39,10 @@ let defaultSettings = {
   schema: types.unknown,
   typeConversions: false,  // insert convert_<type> nodes (see typing.validateIR)
   enableOptimizations: false,
+  // store an aggregate where an update that only copies it would put it
+  // (optimizer.elimCopies): the loopgens write the aggregate at its dest and
+  // keep only the copy's init
+  elimCopies: false,
 
   // backend selection -- simple-eval.js
   backend: "js",
@@ -999,6 +1003,12 @@ let compile = (q,userSettings={}) => {
     q = extract2(q, seen2)
   }
 
+  // 9b. Copies of aggregates: store the aggregate in the copy's place
+  let copies
+  if (settings.elimCopies && settings.extractAssignments && settings.loopGen && !settings.newCodegen &&
+      (settings.backend == "js" || settings.backend == "c-new"))
+    copies = optimizer.elimCopies({ assignments, filters, vars, q, settings })
+
   // 10. Compute legal order of assignments
   let order = computeOrder(q)
 
@@ -1088,16 +1098,16 @@ let compile = (q,userSettings={}) => {
     return wrap
   }
 
-  let code = emitCode(q,order)
+  // let code
+  // emitCode(q,order)
 
-  code = fixIndent(code)
+  // code = fixIndent(code)
 
   trace.log(pseudo)
-  trace.log(code)
+  // trace.log(code)
+  let code
 
   if (settings.loopGen) {
-
-    let code0 = code
 
     let loops = settings.optLoopgen ? scheduleC2(q) : emitLoops(q,order)
 
@@ -1110,11 +1120,11 @@ let compile = (q,userSettings={}) => {
     //   expect(code.split("\n")).toEqual(code0.split("\n"))
     // }
 
-    api.logDebugOutput({pseudo: pseudo, c2_old: code0, c2: code})
+    api.logDebugOutput({pseudo: pseudo, c2: code})
   } else {
-    api.logDebugOutput({pseudo: pseudo, c2_old: "loopGen off", c2: code})
+    code = emitCode(q,order)
+    api.logDebugOutput({pseudo: pseudo, c2_old: code})
   }
-
 
   // ---- link / eval ----
 
@@ -1130,7 +1140,7 @@ let compile = (q,userSettings={}) => {
     src,
     resultType: q.schema,
     ir: {filters, assignments, vars, order},
-    pseudo, code
+    pseudo, code, elimCopies: copies
   }
   return wrap
 }

@@ -402,6 +402,15 @@ let emitFilters2 = (scope, trueFree, iter, enabled = [], domains = []) => body =
 }
 
 
+// The statement that writes assignment i's slot. Copy elimination
+// (optimizer.elimCopies) may store an aggregate in another tmp, at
+// q.dest = { tmp, path }: then the statement writes there, tmp<dest.tmp> at
+// the path's keys. Its only reader was the copy, whose update is dropped
+// (q.elimUpdate), so nothing reads the aggregate's own slot.
+// let slotStmt = (key, i, q) => q.dest
+//   ? { key, arg: [{ key: "ref", op: q.dest.tmp }, { ...q, fre: q.dest.path }] }
+//   : { key, arg: [{ key: "ref", op: i }, q] }
+
 let emitLoops = (q, order) => {
   let buf = []
 
@@ -412,8 +421,16 @@ let emitLoops = (q, order) => {
       let [i] = is
       let q = assignments[i]
 
-      buf.push("// --- tmp"+i+" ---")
+      buf.push("// --- tmp"+i+" ---" +
+        (q.dest ? " stored at tmp"+q.dest.tmp+"["+q.dest.path.join("][")+"]" : "") +
+        (q.elimUpdate ? " (copy: init only)" : ""))
       let scope = { vars:[], filters:[], buf }
+      // is it going to be assigned to somewhere else?
+      // if so, assign to that node directly with the expected path
+      if (q.dest) {
+        i = q.dest.tmp
+        q = { ...q, fre: q.dest.path }
+      }
 
       // emit initialization first (so that sum empty = 0)
       if (initRequired(q)) {
@@ -421,6 +438,12 @@ let emitLoops = (q, order) => {
         emitFilters1(scope, q.fre, [], q.extInit, needProject)(scope1 => {
           scope1.buf.push({ key: "init", arg: [{ key: "ref", op: i}, q]})
         })
+      }
+
+      // a copy whose aggregate is stored in its place: its init only
+      if (q.elimUpdate) {
+        buf.push("")
+        continue
       }
 
       // idempotent ops do not need projection
