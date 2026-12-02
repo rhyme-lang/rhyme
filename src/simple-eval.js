@@ -39,10 +39,12 @@ let defaultSettings = {
   schema: types.unknown,
   typeConversions: false,  // insert convert_<type> nodes (see typing.validateIR)
   enableOptimizations: false,
+
+  // optimizations
   // store an aggregate where an update that only copies it would put it
   // (optimizer.elimCopies): the loopgens write the aggregate at its dest and
   // keep only the copy's init
-  elimCopies: false,
+  elimCopies: true,
 
   // backend selection -- simple-eval.js
   backend: "js",

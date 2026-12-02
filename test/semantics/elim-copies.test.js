@@ -70,7 +70,7 @@ test("results are unchanged, under both loopgens and for no rows", () => {
   let data = [{ key: "a", value: 1 }, { key: "b", value: 2 }, { key: "a", value: 3 }]
   for (let q of ["{ data.*A.key: sum(data.*A.value) }", "{ data.*A.key: { data.*A.value: count(data.*A.key) } }"])
     for (let optLoopgen of [false, true]) {
-      let off = compile(rh([q]), { optLoopgen })
+      let off = compile(rh([q]), { optLoopgen, elimCopies: false })
       let on = compile(rh([q]), { optLoopgen, elimCopies: true })
       expect(on({ data })).toEqual(off({ data }))
       // no rows: the copy's init still makes the result {}
@@ -84,8 +84,10 @@ test("the aggregate is written at its dest, and the copy's update is gone", () =
   expect(code).not.toContain("rt.stateful.update(")
 })
 
-test("off by default", () => {
-  let f = compile(rh`{ data.*A.key: sum(data.*A.value) }`)
-  expect(f.explain.elimCopies).toBeUndefined()
-  expect(f.explain.ir.assignments.some(a => a.dest || a.elimUpdate)).toBe(false)
+test("on by default, and can be switched off", () => {
+  let q = rh`{ data.*A.key: sum(data.*A.value) }`
+  expect(compile(q).explain.elimCopies.dests).toEqual([{ tmp: 0, at: "tmp1[K0]" }])
+  let off = compile(q, { elimCopies: false })
+  expect(off.explain.elimCopies).toBeUndefined()
+  expect(off.explain.ir.assignments.some(a => a.dest || a.elimUpdate)).toBe(false)
 })
