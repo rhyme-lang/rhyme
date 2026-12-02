@@ -1034,17 +1034,27 @@ let emitSlot = (stm, scope, extra = []) => {
   return c.call("rh_slot", c.addr(tmpSym(lhs.op)), cKeys(keys))
 }
 
+// the slot a statement writes, for its comment: tmp<i>[fre...] -- the path
+// of its dest when an aggregate is stored in another tmp (q.dest)
+let slotText = stm => `tmp${stm.arg[0].op}[${stm.arg[1].fre}]`
+
 // tmp<i>[fre...] ??= init  (rt.init):
 //   rh_val *p<n> = rh_slot(&tmp<i>, keys, n); if (rh_is_nullish(*p<n>)) *p<n> = <init>;
-// init is evaluated only when the slot is empty, as JS's ??= does.
+//   with no keys: if (rh_is_nullish(tmp<i>)) tmp<i> = <init>;
+// init is evaluated only when the slot is empty, as JS's ??= does. That
+// matters even with no keys: an aggregate stored in tmp<i>'s place (its
+// q.dest, optimizer.elimCopies) fills tmp<i> before tmp<i>'s own init runs.
 let emitInitStm = (stm, scope) => {
   let [lhs, q] = stm.arg
   let buf = scope.buf
-  c.comment(buf)(`init ${pretty(lhs)} = ${pretty(q)}`)
+  c.comment(buf)(`init ${slotText(stm)} = ${pretty(q)}`)
   if (isScalarTmp(lhs.op)) {
     emitScalarInit(lhs.op, buf)
   } else if (q.fre.length == 0) {
-    c.stmt(buf)(c.assign(tmpSym(lhs.op), asBoxed(emitInitValue(q, scope)).expr))
+    let tmp = tmpSym(lhs.op)
+    c.if(buf)(c.call("rh_is_nullish", tmp), buf => {
+      c.stmt(buf)(c.assign(tmp, asBoxed(emitInitValue(q, childScope(scope))).expr))
+    })
   } else {
     let slot = newName(scope.ctx, "p")
     c.declarePtr(buf)("rh_val", slot, emitSlot(stm, scope))
@@ -1066,7 +1076,7 @@ let emitInitStm = (stm, scope) => {
 let emitUpdateStm = (stm, scope) => {
   let [lhs, q] = stm.arg
   let buf = scope.buf
-  c.comment(buf)(`update ${pretty(lhs)} = ${pretty(q)}`)
+  c.comment(buf)(`update ${slotText(stm)} = ${pretty(q)}`)
   if (q.key == "update") {
     let v = bind(scope, asBoxed(emitExpr(q.arg[2], scope)))
     ifPresent(buf, presentOf(v), buf => {
@@ -1238,7 +1248,13 @@ let emitCodeLowLevelC = (loops, ir) => {
   if (usesInput) declareRoot("inp", c.call("rh_read_input_json", "argc", "argv"))
   for (let [file, sym] of inputFiles)
     declareRoot(sym, c.call("yyjson_doc_get_root", c.call("rh_load_json", cStr(file).lit)))
-  assignments.forEach((_, i) => isScalarTmp(i) ? declareScalarTmp(tmps, i) : c.declareVar(tmps)("rh_val", tmpSym(i), "rh_undef"))
+  // (not for an aggregate stored in another tmp, q.dest: nothing reads or
+  // writes its own)
+  assignments.forEach((q, i) => {
+    if (q.dest) return
+    if (isScalarTmp(i)) declareScalarTmp(tmps, i)
+    else c.declareVar(tmps)("rh_val", tmpSym(i), "rh_undef")
+  })
 
   let buf = []
   buf.push(`#include "rhyme_rt.h"`)
