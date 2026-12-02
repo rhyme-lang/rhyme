@@ -563,8 +563,7 @@ optimizer.loopsConsolidate = (q, vars) => {
 // ref is a candidate. The copy C = {}{ K...: A[...] } is eliminated when:
 //
 //   1. C is a plain update (not inplace) of the fresh constant {}
-//   2. every key of C is a var -- not a constant, a deep var or a var
-//      constant folding replaces
+//   2. every key of C is a var -- not a constant or a deep var
 //   3. C's value is exactly a ref to A
 //   4. A's free vars are C's free vars and keys: both nests iterate the same
 //      generators (filters belong to vars), so the same keys, in the same
@@ -576,7 +575,7 @@ optimizer.loopsConsolidate = (q, vars) => {
 //   7. no aliasing: C's value is A's only read, nothing extends A, and
 //      nothing extends C in place or more than one level deep
 
-const { initRequired, updateKeys, constForVar } = require("./simple-codegen")
+const { initRequired, updateKeys } = require("./simple-codegen")
 
 let isDeepVar = s => s.startsWith("**")
 
@@ -592,7 +591,7 @@ let sameSet = (a, b) => a.length == b.length && a.every(x => b.includes(x))
 
 // Why the copy at index c cannot be eliminated, or undefined if it can.
 let copyRefusal = (ir, c) => {
-    let { assignments, filters, vars, q, settings } = ir
+    let { assignments, filters, vars, q } = ir
     let C = assignments[c]
     let [base, , value] = C.arg
     if (C.mode == "inplace") return "inplace update"
@@ -602,7 +601,6 @@ let copyRefusal = (ir, c) => {
     for (let k of keys) {
         if (k.key != "var") return "constant key"
         if (isDeepVar(k.op)) return "deep var key " + k.op
-        if (settings.constantFold && constForVar(filters, k.op) !== undefined) return "key " + k.op + " is constant folded"
     }
     if (value.key != "ref") return "value is not a ref"
     let a = value.op
@@ -627,7 +625,7 @@ let copyRefusal = (ir, c) => {
     }
 }
 
-// The pass. ir: { assignments, filters, vars, q, settings }. Sets
+// The pass. ir: { assignments, filters, vars, q }. Sets
 // A.dest = { tmp, path } (path: the var names of the slot, outermost
 // first) on each eliminated copy's aggregate and C.elimUpdate = true on the
 // copy (its update is dropped, its init kept), and returns a report: the

@@ -64,27 +64,6 @@ let isFresh = q => {
 }
 
 
-// The constant var s is bound to, when every filter for it is
-// mkset(const); undefined otherwise. Over the given filters, so that the C
-// backend (c-codegen.js) shares it.
-let constForVar = (filters, s) => {
-  let c
-  for (let i in filters) {
-    let f = filters[i]
-    let v1 = f.arg[1].op
-    let g1 = f.arg[0]
-    if (v1 == s && g1.key == "mkset" && g1.arg[0].key == "const") {
-      if (c === undefined)
-        c = g1.arg[0].op
-      else
-        return undefined
-    }
-  }
-  return c
-}
-
-let resolveConstForVar = s => constForVar(filters, s)
-
 // The key of an update q, as the list of keys of the path it stores at below
 // its slot. q.arg[1] is one of:
 //   var K              a group key, bound by its generator mkset(e)[K]
@@ -107,11 +86,7 @@ let isDeepVarStr = s => s.startsWith("**")
 let isDeepVarExp = s => s.key == "var" && isDeepVarStr(s.op)
 
 
-let quoteVar = s => {
-  let c = settings.constantFold && resolveConstForVar(s)
-  if (c) return quoteConst(c)
-  else return s.replaceAll("*", "x")
-}
+let quoteVar = s => s.replaceAll("*", "x")
 
 // A var whose type is a number binds its keys as numbers: JS iterates names,
 // so every loop that binds a var from a collection's keys converts them
@@ -188,11 +163,8 @@ let codegen = (q, scope) => {
     return quoteIndexVarsXS("tmp", xs)
   } else if (q.key == "domref") {
     // the projected domain of an outer join variable (simple-loopgen
-    // emitDomains), indexed by its dependencies; drop constant-folded
-    // vars as initTemp does
+    // emitDomains), indexed by its dependencies
     let xs = q.arg.map(x => x.op)
-    if (settings.constantFold)
-      xs = xs.filter(x => !resolveConstForVar(x))
     return quoteIndexVarsXS("proj"+q.op, xs)
   } else if (q.key == "genref") {
     let q1 = filters[q.op]
@@ -422,8 +394,7 @@ let emitDomains = (scope, trueFree, sources, enabled) => (buf, codegen) => {
     let deps = vars[v].vars.filter(x => x != v) // transitively closed
     let key = [...deps, v]
     let id = "d"+(domainCount++)
-    let xs = settings.constantFold ? key.filter(x => !resolveConstForVar(x)) : key
-    let ys = xs.map(x => ","+quoteVar(x)).join("")
+    let ys = key.map(x => ","+quoteVar(x)).join("")
 
     buf.push("// DOMAIN "+v+" = "+sources[v].map(i => pretty(filters[i])).join(" | "))
     buf.push("let proj"+id+" = {}")
@@ -757,9 +728,7 @@ let emitStmListLowLevel = (q, scope) => {
           //  - a may eval to undefined  (see test undefinedKey)
           //  - x may already be defined in scope (see graphicsBasicTestParsing)
           //
-          if (settings.constantFold && resolveConstForVar(v1)) { // constant propagated directly
-            emitStmListLowLevel(stm.body, scope1)
-          } else if (g1.key == "mkset") {
+          if (g1.key == "mkset") {
             buf.push("if ("+codegen(g1.arg[0],scopeg1)+" !== undefined) {")
             buf.push("let "+quoteVar(v1)+" = "+codegen(g1.arg[0],scopeg1))
             scope1.vars.push(v1)
@@ -799,9 +768,7 @@ let emitStmListLowLevel = (q, scope) => {
           emitStmListLowLevel(stm.body, scope1)
           buf.push("})")
       } else {
-          if (settings.constantFold && resolveConstForVar(v1)) { // constant propagated directly
-            emitStmListLowLevel(stm.body, scope)
-          } else if (g1.key == "domref") {
+          if (g1.key == "domref") {
             buf.push("if ("+codegen(g1,scopeg1)+"?.["+quoteVar(v1)+"] === undefined) continue")
             scope1.vars.push(v1)
             emitStmListLowLevel(stm.body, scope1)
@@ -852,9 +819,6 @@ let emitStmListLowLevel = (q, scope) => {
       // let scopeg1 = { buf, vars: [], filters: [] }
       let scope1 = { buf, vars: [...scope.vars], filters: [...scope.filters] }
 
-      if (settings.constantFold)
-        iter = iter.filter(x => !resolveConstForVar(x))
-
       let projName = "proj"+id
       let closing = ""
       let prefix = projName
@@ -895,9 +859,6 @@ let emitStmListLowLevel = (q, scope) => {
     } else if (stm.key == "initTemp") {
 
       let [id,iter] = stm.arg
-
-      if (settings.constantFold)
-        iter = iter.filter(x => !resolveConstForVar(x))
 
         let xs = [...iter.map(quoteVar)]
         let ys = xs.map(x => ","+x).join("")
@@ -1470,15 +1431,8 @@ let translateToNewCodegen = q => {
   let generatorStms = []
   let tmpVarWriteRank = {}
 
-  let nonconst = xs => {
-    if (settings.constantFold)
-      return xs.filter(x => !resolveConstForVar(x))
-    else
-      return xs
-  }
-
   // generator ir api: mirroring necessary bits from ir.js
-  let expr = (txt, ...args) => ({ txt, deps: nonconst(args) })
+  let expr = (txt, ...args) => ({ txt, deps: args })
 
   let call = (func, ...es) => expr(func+"("+es.map(x => x.txt).join(",")+")", ...es.flatMap(x => x.deps))
 
@@ -1558,8 +1512,6 @@ let translateToNewCodegen = q => {
   let gensForVar = getFilterIndex()
   for (let i in filters) {
     let q = filters[i]
-    if (settings.constantFold && resolveConstForVar(q.arg[1].op))
-      continue
     // Mirror outer join semantics, new-codegen does not need to emit maybe filters
     // Need to handle all-maybe case correctly (full-outer joins)
     if (q.mode == "maybe" &&
@@ -1588,7 +1540,6 @@ let translateToNewCodegen = q => {
 
 exports.initRequired = initRequired
 exports.isFresh = isFresh
-exports.constForVar = constForVar
 exports.updateKeys = updateKeys
 exports.keyNumVar = keyNumVar
 

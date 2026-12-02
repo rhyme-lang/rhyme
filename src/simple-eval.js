@@ -52,7 +52,6 @@ let defaultSettings = {
   loopGen: true,
   optLoopgen: false, // schedule with opt-loopgen instead of emitLoops
   elimProjections: true,
-  constantFold: true
 
   // the c backend defaults its own settings at the point of use,
   // see reset() in cgen/codegen.js and cgen/collections.js
@@ -1007,7 +1006,7 @@ let compile = (q,userSettings={}) => {
   let copies
   if (settings.elimCopies && settings.extractAssignments && settings.loopGen && !settings.newCodegen &&
       (settings.backend == "js" || settings.backend == "c-new"))
-    copies = optimizer.elimCopies({ assignments, filters, vars, q, settings })
+    copies = optimizer.elimCopies({ assignments, filters, vars, q })
 
   // 10. Compute legal order of assignments
   let order = computeOrder(q)
