@@ -55,6 +55,8 @@ let varType = (filters, v) => {
 
 let planTmp = (q, filters) => {
   let boxed = reason => ({ storage: "boxed", reason })
+  // stored in another tmp's slots (optimizer.elimCopies): that tmp's storage
+  if (q.dest) return boxed("stored in tmp" + q.dest.tmp)
   if (q.key == "update") return boxed("object construction")
   if (q.key == "prefix") return boxed("prefix")
   if (q.key != "stateful") return boxed("unexpected " + q.key)

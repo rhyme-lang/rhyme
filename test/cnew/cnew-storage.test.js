@@ -8,9 +8,11 @@ const { typing } = require("../../src/typing")
 
 let schema = typing.parseType`{data: {*u32: {key: string, cat: u32, value: u32, f: f64, m: u32 | string}}}`
 
-// the plan for a query: compiled by the js backend, which builds the same IR
+// the plan for a query: compiled by the js backend, which builds the same IR.
+// Copy elimination is off, so that a grouped aggregate is planned on its own
+// (see the last test for it on)
 let plan = (q, settings = {}) => {
-  let f = compile(rh([q]), { schema, ...settings })
+  let f = compile(rh([q]), { schema, elimCopies: false, ...settings })
   let ir = { ...f.explain.ir, settings }
   return planStorage(ir)
 }
@@ -66,4 +68,10 @@ test("what stays boxed, and why", () => {
   expect(plan("first(data.*A)")[0]).toEqual({ storage: "boxed", reason: "value object" })
   // switched off
   expect(plan("sum(data.*A.value)", { unbox: false })).toEqual([{ storage: "boxed", reason: "unbox: false" }])
+})
+
+test("an aggregate stored in its copy's place (elimCopies) is its dest's storage", () => {
+  let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { elimCopies: true })
+  expect(t0).toEqual({ storage: "boxed", reason: "stored in tmp1" })
+  expect(t1).toEqual({ storage: "boxed", reason: "object construction" })
 })
