@@ -4,7 +4,7 @@
 // representations (cnew/value.js). Generic C syntax is in cgen/c-emitter.js.
 
 // Rhyme variable -> C identifier: *A -> xA, D0 -> D0. Same as quoteVar in
-// simple-codegen.js, minus constant folding (handled by emitVar).
+// simple-codegen.js.
 let cVar = s => s.replaceAll("*", "x")
 
 let tmpSym = i => "tmp" + i

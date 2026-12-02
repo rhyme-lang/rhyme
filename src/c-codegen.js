@@ -54,7 +54,7 @@ const { REPR, value, unionDeps, asBoxed, cDeclType, presentOf, cConst } = requir
 const { cTypes, cTypeOf, isNumberType, isIntegerType, boxClass, unboxedType, mayBeMissing } = require("./cnew/types")
 const { planStorage } = require("./cnew/storage")
 // helpers shared with the js emitter
-const { initRequired, isFresh, constForVar, updateKeys, keyNumVar } = require("./simple-codegen")
+const { initRequired, isFresh, updateKeys, keyNumVar } = require("./simple-codegen")
 const { c } = require("./cgen/c-emitter")
 const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
 
@@ -574,17 +574,9 @@ let emitConst = (q, scope) => {
   return value.boxed(cConst(q.op), fresh ? { unshared: true } : { constant: q.op })
 }
 
-// The constant a var is folded to, or undefined. Same truthiness test as
-// quoteVar and emitStmListLowLevel, so a var is folded here exactly when the
-// loop that would bind it is skipped.
-let foldedConst = s => settings.constantFold ? constForVar(filters, s) : undefined
-
-// var: the value the enclosing loop bound it to (see emitFor), or its folded
-// constant
+// var: the value the enclosing loop bound it to (see emitFor)
 let emitVarName = (s, scope) => {
   if (isDeepVarStr(s)) todo("deep var " + s)
-  let k = foldedConst(s)
-  if (k) return value.boxed(cConst(k))
   if (!(s in scope.vars)) throw new Error("c-new: variable " + s + " is not bound here")
   return scope.vars[s]
 }
@@ -592,8 +584,7 @@ let emitVarName = (s, scope) => {
 let emitVar = (q, scope) => emitVarName(q.op, scope)
 
 // domref: an outer join var's domain proj<id> (see emitDeclareTemp), indexed
-// by the vars it depends on; constant-folded vars are dropped, as initTemp
-// drops them
+// by the vars it depends on
 let emitDomref = (q, scope) => {
   let e = root(projSym(q.op), [HEAP])
   for (let v of projIter(q.arg.map(x => x.op), "domain"))
@@ -928,7 +919,6 @@ let known = x => ({ ...x, present: null, maybeMissing: false })
 let ifPresent = (buf, cond, body) => cond == null || cond == "true" ? c.block(buf)(body) : c.if(buf)(cond, body)
 
 // for v <- g (filter i):
-//   constant-folded var  -> just the body
 //   g = mkset(e)         -> if (<e present>) { body }, v and gen<i> being e
 //                           itself (mkset(e)[e] is e), read as v's type
 //   g typed JSON, v an integer or string by type
@@ -943,11 +933,6 @@ let emitFor = (stm, scope) => {
   let buf = scope.buf
 
   if (isDeepVarStr(v1)) todo("for over deep var " + v1)
-
-  if (foldedConst(v1)) {
-    emitStmList(stm.body, childScope(scope))
-    return
-  }
 
   // the generator is evaluated in the outer scope, before v is bound
   let srcV = emitExpr(g1.key == "mkset" ? g1.arg[0] : g1, scope)
@@ -1014,7 +999,6 @@ let emitFor = (stm, scope) => {
 }
 
 // if v in g (filter i), v already bound:
-//   constant-folded var  -> just the body
 //   otherwise            -> <T> e<n> = g[v]; if (<e<n> present>) { body }
 //                           (gen<i> is e<n>, the get bound as any step -- a
 //                           get already computed here is reused; T is
@@ -1026,11 +1010,6 @@ let emitIf = (stm, scope) => {
   let buf = scope.buf
 
   if (isDeepVarStr(v1)) todo("if on deep var " + v1)
-
-  if (foldedConst(v1)) {
-    emitStmList(stm.body, scope)
-    return
-  }
 
   let src = emitExpr(g1, scope)
   let key = typedKey(scope, emitVarName(v1, scope))
@@ -1127,12 +1106,11 @@ let emitUpdateStm = (stm, scope) => {
 // The vars come back as the map keys are stored: array indices as integers,
 // other keys as strings (see map keys in rhyme_rt.h). JS for-in gives strings
 // for both.
-// Constant-folded vars are dropped from the path, as the JS emitter does.
 // Deep vars are stored encoded in JS (rt.encodeTemp); not supported yet.
 
 let projIter = (iter, what) => {
   for (let x of iter) if (isDeepVarStr(x)) todo(what + " over deep var " + x)
-  return iter.filter(x => !foldedConst(x))
+  return iter
 }
 
 let emitDeclareTemp = (stm, scope) => {
@@ -1198,10 +1176,6 @@ let emitForTempMult = (stm, scope) => {
 let emitForTemp = (stm, scope) => {
   let [v1, g1] = stm.arg
   if (isDeepVarStr(v1)) todo("forTemp over deep var " + v1)
-  if (foldedConst(v1)) {
-    emitStmList(stm.body, scope)
-    return
-  }
   let src = emitBoxed(g1, scope).expr
   killWrites(scope, stm.body)
   let body = childScope(scope)
