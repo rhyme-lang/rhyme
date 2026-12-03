@@ -161,6 +161,8 @@ let childScope = scope => ({
 //              levels below the slot (into a nested map the shallow copy
 //              shares with e0's source -- in JS too).
 //   a binding  a loop var or gen<i> declared again (shadowing), defensively
+// Table lookups are shared by path, and an entry's position outlives writes
+// to the table (see "positions" under scalar and table tmps).
 // A loop kills, on entry, whatever its body's writes would: an entry made
 // before the loop would be stale from the second iteration on. Under
 // opt-loopgen a tmp is also read in the nest that writes it, after the write,
@@ -879,13 +881,16 @@ let emitScalarInit = (i, buf) => {
 }
 
 // body(buf) under cond, or unconditionally if it always holds
-let under = (buf, cond, body) => cond == null || cond == "true" ? body(buf) : c.if(buf)(cond, body)
+let under = (buf, cond, body) => cond == "false" ? undefined : cond == null || cond == "true" ? body(buf) : c.if(buf)(cond, body)
 
 // The reducer q's next state, its argument x in the state's type t. cell:
-//   open(buf)   finds the state, emitting into buf what that takes (a table
-//               put), and returns { lv, isNew, mark }: the state as an
-//               lvalue, a C condition true when it holds no value yet (null
-//               if it always holds one), and statements marking it present
+//   open(buf, inBlock)
+//               finds the state, emitting into buf what that takes (a table
+//               put) -- inBlock: buf is a block of its own -- and returns
+//               { lv, isNew, mark }: the state as an lvalue, a C condition
+//               true when it holds no value yet (null if it always holds
+//               one, "false" if it is known to hold one), and statements
+//               marking it present
 //   opens       whether open emits anything; then it runs only once x is
 //               known to be there, so a missing value creates no entry
 let emitReducer = (q, t, x, buf, cell) => {
@@ -895,6 +900,10 @@ let emitReducer = (q, t, x, buf, cell) => {
 
   // the step on an open cell: { cond, stmts }
   let step = ({ lv, isNew, mark = [] }) => {
+    if (isNew == "false") {
+      if (q.op == "first" || q.op == "any") return { cond: "false", stmts: [] }
+      isNew = null
+    }
     let fresh = (a, b) => isNew ? `(${isNew} ? ${a} : ${b})` : b
     switch (q.op) {
       case "sum": case "product":
@@ -915,11 +924,12 @@ let emitReducer = (q, t, x, buf, cell) => {
   let emitStmts = stmts => buf => stmts.forEach(st => c.stmt(buf)(st))
 
   if (!cell.opens) {
-    let { cond, stmts } = step(cell.open(buf))
-    return under(buf, andConds(outer, cond), emitStmts(stmts))
+    let { cond, stmts } = step(cell.open(buf, false))
+    return under(buf, cond == "false" ? "false" : andConds(outer, cond), emitStmts(stmts))
   }
+  let inBlock = outer != null && outer != "true"
   under(buf, outer, buf => {
-    let { cond, stmts } = step(cell.open(buf))
+    let { cond, stmts } = step(cell.open(buf, inBlock))
     under(buf, cond, emitStmts(stmts))
   })
 }
@@ -981,40 +991,84 @@ let declareTable = (statics, buf, i) => {
   c.declarePtr(buf)("rh_tab", tmpSym(i), c.call("rh_tab_new", "&" + ttSym(i, 0)))
 }
 
-// var v as a key of type `type`, as C: an rh_str, or an integer as int64_t
-// (tabKeyOf; the plan checked its type)
+// var v as a key of type `type`: an rh_str, or an integer as int64_t, as a
+// value (tabKeyOf; the plan checked its type)
 let tabKey = (scope, v, type) => {
   let k = tabKeyOf(scope, emitVarName(v, scope), type, true)
   if (!k) throw new Error("c-new: internal: key " + v + " is not a " + type)
-  return k.expr
+  return k
 }
 
-// the keys of the plan's first vars.length levels, as C
+// the keys of the plan's first vars.length levels
 let tabKeys = (scope, i, vars) => vars.map((v, j) => tabKey(scope, v, keyType(storage[i].keys[j])))
 
 let putFn = (i, level) => keyType(storage[i].keys[level]) == "string" ? "rh_tab_put_s" : "rh_tab_put_i"
 let findFn = (i, level) => keyType(storage[i].keys[level]) == "string" ? "rh_tab_find_s" : "rh_tab_find_i"
 
-// find or insert keys in table tmp<i>, a level each, into the child tables:
+// --- positions ---
+//
+// A level of table tmp<i> is named by its path: the C texts of the keys
+// leading to it, which writes and reads convert alike (tabKeyOf, bound
+// once per block). Lookups by path are shared through the CSE tables:
+//
+//   tabpos|path    the position of an entry known to exist -- after a put,
+//                  or in a loop over the level -- as { pos }. A position
+//                  never moves, so a write to the table leaves it valid: its
+//                  deps are the keys' only.
+//   tabchild|path  the child table at an entry known to exist, { expr }:
+//                  created once, never moved. Deps: the keys'.
+//   tabfind|path   a find, { pos }, -1 if absent: a write may add the key,
+//                  so it depends on tmp<i> too.
+//   tabget|path    the value read (tabGet): a write may change it; on tmp<i>.
+//
+// An entry is recorded in the layer of the block its locals are declared
+// in, so a lookup inside an if is not reused after it.
+
+let pathKey = (kind, i, path) => `${kind}|${i}|${path.join("|")}`
+
+let lookupTab = (scope, kind, i, path) => cseOn() ? lookup(scope.cse, pathKey(kind, i, path)) : undefined
+
+let recordTab = (scope, kind, i, path, entry) => {
+  if (cseOn()) scope.cse.entries.set(pathKey(kind, i, path), entry)
+  return entry
+}
+
+// the child table at the entry `path` of table tmp<i>, at position pos of
+// tab, which exists: rh_tab_child, once per block
+let tabChild = (scope, i, path, tab, pos, deps) => {
+  let hit = lookupTab(scope, "tabchild", i, path)
+  if (hit) return hit.expr
+  let child = newName(scope.ctx, "t")
+  c.declarePtr(scope.buf)("rh_tab", child, c.call("rh_tab_child", tab, pos))
+  recordTab(scope, "tabchild", i, path, { expr: child, deps })
+  return child
+}
+
+// find or insert keys (values) in table tmp<i>, a level each, into the child
+// tables -- reusing what this block already put:
 //   bool c<n>; uint32_t q<m> = rh_tab_put_s(tmp<i>, k0, &c<n>);
 //   rh_tab *t<l> = rh_tab_child(tmp<i>, q<m>); uint32_t q<m+1> = ...
-// -> { tab, pos, created }: the last level's table, the position in it, and
-// whether the last key is new
-let tabPut = (buf, ctx, i, keys) => {
+// -> { tab, pos, created, path, deps }: the last level's table, the position
+// in it, whether the last key is new -- a bool local, or "false" if this
+// block had put it already -- and the path and its keys' deps
+let tabPut = (scope, i, keys) => {
+  let buf = scope.buf
   let tab = tmpSym(i)
-  let created = newName(ctx, "c")
-  c.declareVar(buf)("bool", created)
-  let pos
+  let path = [], deps = new Set()
+  let pos, created, flag
   keys.forEach((k, j) => {
-    if (j > 0) {
-      let child = newName(ctx, "t")
-      c.declarePtr(buf)("rh_tab", child, c.call("rh_tab_child", tab, pos))
-      tab = child
-    }
-    pos = newName(ctx, "q")
-    c.declareVar(buf)("uint32_t", pos, c.call(putFn(i, j), tab, k, c.addr(created)))
+    if (j > 0) tab = tabChild(scope, i, path, tab, pos, new Set(deps))
+    path.push(k.expr)
+    for (let d of k.deps) deps.add(d)
+    let hit = lookupTab(scope, "tabpos", i, path)
+    if (hit) { pos = hit.pos; created = "false"; return }
+    if (!flag) { flag = newName(scope.ctx, "c"); c.declareVar(buf)("bool", flag) }
+    pos = newName(scope.ctx, "q")
+    c.declareVar(buf)("uint32_t", pos, c.call(putFn(i, j), tab, k.expr, c.addr(flag)))
+    recordTab(scope, "tabpos", i, path, { pos, deps: new Set(deps) })
+    created = flag
   })
-  return { tab, pos, created }
+  return { tab, pos, created, path, deps }
 }
 
 // the cell of a table's values at a position, as an lvalue
@@ -1032,12 +1086,14 @@ let emitTableInit = (stm, scope) => {
   let level = q.fre.length
   if (level == 0) return
   let keys = tabKeys(scope, i, q.fre)
-  let { tab, pos, created } = tabPut(buf, scope.ctx, i, keys)
+  let { tab, pos, created, path, deps } = tabPut(scope, i, keys)
   if (level < storage[i].keys.length) {
-    c.stmt(buf)(c.call("rh_tab_child", tab, pos))
+    tabChild(scope, i, path, tab, pos, deps)
     return
   }
   if (q.key != "stateful") throw new Error("c-new: internal: table value is not a reducer -- " + pretty(q))
+  // put already in this block: the entry, and its start, are there
+  if (created == "false") return
   c.if(buf)(created, buf => c.stmt(buf)(c.assign(tabCell(i, tab, pos), startValue(q, storage[i].value))))
 }
 
@@ -1055,8 +1111,10 @@ let emitTableUpdate = (stm, scope) => {
   let noInit = !initRequired(q)
   emitReducer(q, t, x, scope.buf, {
     opens: true,
-    open: buf => {
-      let { tab, pos, created } = tabPut(buf, scope.ctx, i, keys)
+    // in a block of its own (under the value's presence) the puts are that
+    // block's
+    open: (buf, inBlock) => {
+      let { tab, pos, created } = tabPut(inBlock ? { ...childScope(scope), buf } : scope, i, keys)
       return { lv: tabCell(i, tab, pos), isNew: noInit ? created : null }
     },
   })
@@ -1094,48 +1152,63 @@ let tabKeyOf = (scope, key, kt, trusted = false) => {
 }
 
 // the value at position pos of the last level `tab` of table tmp<i>: present
-// where pos >= 0, and read only then, so no use can read past the table
-let tabCellValue = (scope, i, tab, pos, deps) => {
+// where pos >= 0, and read only then, so no use can read past the table --
+// or, exists: at an entry known to exist, as is
+let tabCellValue = (scope, i, tab, pos, deps, exists = false) => {
   let t = storage[i].value
   let cell = tabCell(i, tab, pos)
+  if (exists) return bind(scope, t == "string" ? value.str(cell, { deps, maybeMissing: false }) : value.scalar(cell, t, { deps }))
   if (t == "string") return bind(scope, value.str(`(${pos} >= 0 ? ${cell} : rh_no_str)`, { deps }))
   return bind(scope, value.scalar(`(${pos} >= 0 ? ${cell} : 0)`, t, { present: `${pos} >= 0`, deps }))
 }
 
-// the CSE entry of src[key] on a table: by the table and the key, whose C
-// texts are leaves. A loop over the table makes one for its own key.
-let tabGetKey = (src, k) => `tabget|${src.expr}|${k.expr}`
-
-// src[key] on a tab value src, or null if the key does not convert:
-//   int32_t q<m> = <src present && key present> ? rh_tab_find_s(src, k) : -1;
-//   then the child, (q<m> >= 0 ? RH_TAB_VAL(src, rh_tab *, q<m>) : NULL),
-//   a tab value one level down, or at the last level the value
-// The same get again in this block, or one around it, is the same value.
+// src[key] on a tab value src, or null if the key does not convert. By what
+// this block knows of the entry (see positions):
+//   it exists       its position: the value read as is, or the child table
+//   a find of it    that find's position
+//   otherwise       int32_t q<m> = <src present && key present> ? rh_tab_find_s(src, k) : -1;
+// then the child, (q<m> >= 0 ? RH_TAB_VAL(src, rh_tab *, q<m>) : NULL), a
+// tab value one level down, or at the last level the value
 let tabGet = (scope, src, key, trusted = false) => {
-  let { tmp: i, level } = src.tab
+  let { tmp: i, level, path: srcPath, pathDeps } = src.tab
   let k = tabKeyOf(scope, key, levelKeyType(i, level), trusted)
   if (!k) return null
-  let ck = tabGetKey(src, k)
-  let hit = cseOn() && lookup(scope.cse, ck)
+  let path = [...srcPath, k.expr]
+  let keyDeps = unionDeps([{ deps: pathDeps }, k])
+  let tab = { tmp: i, level: level + 1, path, pathDeps: keyDeps }
+  let hit = lookupTab(scope, "tabget", i, path)
   if (hit) return hit
-  let find = c.call(findFn(i, level), src.expr, k.expr)
-  let cond = andConds(src.maybeMissing ? src.expr : null, presentOf(k))
-  let pos = newName(scope.ctx, "q")
-  c.declareVar(scope.buf)("int32_t", pos, cond ? `(${cond}) ? ${find} : -1` : find)
+  // the value depends on the table's contents as well
   let deps = unionDeps([src, k])
-  let y = isLastLevel(i, level)
-    ? tabCellValue(scope, i, src.expr, pos, deps)
-    : bind(scope, value.tab(`(${pos} >= 0 ? RH_TAB_VAL(${src.expr}, rh_tab *, ${pos}) : NULL)`,
-      { tmp: i, level: level + 1 }, { deps }))
-  if (cseOn()) scope.cse.entries.set(ck, y)
-  return y
+  let last = isLastLevel(i, level)
+  let y
+  let known = lookupTab(scope, "tabpos", i, path)
+  if (known) {
+    let child = !last && lookupTab(scope, "tabchild", i, path)
+    y = last ? tabCellValue(scope, i, src.expr, known.pos, deps, true)
+      : child ? value.tab(child.expr, tab, { deps, maybeMissing: false })
+      : bind(scope, value.tab(`RH_TAB_VAL(${src.expr}, rh_tab *, ${known.pos})`, tab, { deps, maybeMissing: false }))
+  } else {
+    let found = lookupTab(scope, "tabfind", i, path)
+    let pos = found?.pos
+    if (!found) {
+      let find = c.call(findFn(i, level), src.expr, k.expr)
+      let cond = andConds(src.maybeMissing ? src.expr : null, presentOf(k))
+      pos = newName(scope.ctx, "q")
+      c.declareVar(scope.buf)("int32_t", pos, cond ? `(${cond}) ? ${find} : -1` : find)
+      recordTab(scope, "tabfind", i, path, { pos, deps })
+    }
+    y = last ? tabCellValue(scope, i, src.expr, pos, deps)
+      : bind(scope, value.tab(`(${pos} >= 0 ? RH_TAB_VAL(${src.expr}, rh_tab *, ${pos}) : NULL)`, tab, { deps }))
+  }
+  return recordTab(scope, "tabget", i, path, y)
 }
 
 // read table tmp<i>: level 0 -- a result table (no free vars of its own) is
 // read whole -- then a get per free var
 let tableValue = (i, scope) => {
   let s = tmpSym(i)
-  let x = value.tab(s, { tmp: i, level: 0 }, { deps: new Set([s, HEAP]), maybeMissing: false })
+  let x = value.tab(s, { tmp: i, level: 0, path: [], pathDeps: new Set() }, { deps: new Set([s, HEAP]), maybeMissing: false })
   for (let v of assignments[i].fre) {
     x = tabGet(scope, x, emitVarName(v, scope), true)
     if (!x) throw new Error("c-new: internal: key " + v + " of tmp" + i + " does not convert")
@@ -1165,11 +1238,16 @@ let emitTabLoop = (stm, scope, srcV, body, genDeps, keyDeps) => {
   let valT = last ? tabValType(storage[ti].value) : "rh_tab *"
 
   body.vars[v1] = vt == "string" ? value.str(v, { ...keyDeps, maybeMissing: false }) : value.scalar(v, vt, keyDeps)
-  body.gens[i] = !last ? value.tab(gen, { tmp: ti, level: level + 1 }, { ...genDeps, maybeMissing: false })
+  // the entry at the loop's key: its position q<n> and value gen<i>
+  let k = tabKeyOf(body, body.vars[v1], kt) // a leaf: emits nothing
+  let path = [...srcV.tab.path, k.expr]
+  let keyDeps1 = unionDeps([{ deps: srcV.tab.pathDeps }, k])
+  body.gens[i] = !last ? value.tab(gen, { tmp: ti, level: level + 1, path, pathDeps: keyDeps1 }, { ...genDeps, maybeMissing: false })
     : storage[ti].value == "string" ? value.str(gen, { ...genDeps, maybeMissing: false })
     : value.scalar(gen, storage[ti].value, genDeps)
-  let k = tabKeyOf(body, body.vars[v1], kt) // a leaf: emits nothing
-  if (cseOn()) body.cse.entries.set(tabGetKey(srcV, k), { ...body.gens[i], deps: unionDeps([body.gens[i], srcV, body.vars[v1]]) })
+  recordTab(body, "tabpos", ti, path, { pos: q, deps: keyDeps1 })
+  if (!last) recordTab(body, "tabchild", ti, path, { expr: gen, deps: unionDeps([{ deps: keyDeps1 }, { deps: new Set([gen]) }]) })
+  recordTab(body, "tabget", ti, path, { ...body.gens[i], deps: unionDeps([body.gens[i], srcV, body.vars[v1]]) })
 
   let buf = scope.buf
   c.block(buf)(buf => {
