@@ -237,9 +237,9 @@ let input = {
 let parseOut = s => (s = s.trim()) == "undefined" ? undefined : JSON.parse(s)
 
 // q agrees with js on inp, and its C contains each of `has`
-let check = async (q, has = [], inp = input) => {
-  let js = compile(rh([q]), { schema })
-  let f = await compile(rh([q]), { schema, backend: "c-new", outDir })
+let check = async (q, has = [], inp = input, settings = {}) => {
+  let js = compile(rh([q]), { schema, ...settings })
+  let f = await compile(rh([q]), { schema, ...settings, backend: "c-new", outDir })
   let want = js(inp)
   expect(parseOut(await f(inp))).toEqual(want === undefined ? undefined : JSON.parse(JSON.stringify(want)))
   for (let t of has) expect(f.explain.code).toContain(t)
@@ -321,5 +321,24 @@ describe("generated code", () => {
     // the value at the loop's key is the loop's value: no lookup
     let self = await check("{ *K: { data.*A.key: sum(data.*A.value) }.*K + 1 }")
     expect(self).not.toContain("rh_tab_find_s(tmp1")
+  })
+
+  test("positions are shared: a key put once per block, an entry put is not looked up again", async () => {
+    let count = (code, re) => (code.match(re) ?? []).length
+    let fused = { optLoopgen: true }
+    // init and update in one block: one put
+    let q = "{ data.*A.key: sum(data.*A.value) }"
+    expect(count(await check(q, [], input, fused), /rh_tab_put_s\(/g)).toBe(1)
+    expect(count(await check(q, [], input, { ...fused, cse: false }), /rh_tab_put_s\(/g)).toBe(2)
+    // a level's child table too: the update reuses the init's chain
+    let nested = "{ data.*A.key: { data.*A.cat: count(data.*A.value) } }"
+    let code = await check(nested, [], input, fused)
+    let update = code.slice(code.indexOf("// update tmp2[K1,K0]"))
+    expect(update.slice(0, update.indexOf("}"))).not.toMatch(/rh_tab_(put|child)/)
+    // reducers with no init: the update's put stays under the value's presence
+    await check("{ data.*A.key: first(data.*A.opt) }", [], input, fused)
+    await check("{ data.*A.key: max(data.*A.opt) }", [], input, fused)
+    await check("{ data.*A.key: sum(data.*A.value) / count(data.*A.value) }", [], input, fused)
+    await check("{ data.*A.key: { data.*A.cat: sum(data.*A.value) / count(data.*A.value) } }", [], input, fused)
   })
 })
