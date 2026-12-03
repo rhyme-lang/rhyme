@@ -18,7 +18,8 @@
 // - the sum reducer adds numerically; JS concatenates a numeric string onto
 //   the running sum
 // - writing below a borrowed input object writes into a copy of it; JS
-//   mutates the input in place
+//   mutates the input in place. The same for a typed table reached from
+//   boxed code (see typed tables)
 // - doubles in the printed result use C's %.17g, not JS's shortest form:
 //   0.1 prints as 0.10000000000000001, 1e20 as 1e+20. Same value when parsed
 //   back (zero, -0 included, prints as 0, as in JS); different text.
@@ -91,6 +92,7 @@ enum {
   RH_JSON, // borrowed from an input document
   RH_ARR,
   RH_MAP,
+  RH_TAB, // a typed table (see typed tables), viewed as an object
 };
 
 typedef struct {
@@ -100,6 +102,7 @@ typedef struct {
 
 struct rh_arr;
 struct rh_map;
+struct rh_tab;
 
 // 16 bytes: a string's length sits in the padding after the tag, so the
 // payload is a single word. Arrays and maps keep their count in the heap
@@ -116,6 +119,7 @@ typedef struct {
     yyjson_val *json;
     struct rh_arr *arr;
     struct rh_map *map;
+    struct rh_tab *tab;
   } u;
 } rh_val;
 
@@ -215,7 +219,7 @@ static inline bool rh_is_arr(rh_val v) {
   return v.tag == RH_ARR || (v.tag == RH_JSON && yyjson_is_arr(v.u.json));
 }
 static inline bool rh_is_obj(rh_val v) {
-  return v.tag == RH_MAP || (v.tag == RH_JSON && yyjson_is_obj(v.u.json));
+  return v.tag == RH_MAP || v.tag == RH_TAB || (v.tag == RH_JSON && yyjson_is_obj(v.u.json));
 }
 
 // ----- string helpers -----
@@ -529,6 +533,7 @@ static inline bool rh_strict_eq(rh_val a, rh_val b) {
     case RH_JSON: return a.u.json == b.u.json;
     case RH_ARR: return a.u.arr == b.u.arr;
     case RH_MAP: return a.u.map == b.u.map;
+    case RH_TAB: return a.u.tab == b.u.tab;
     default: return false;
   }
 }
@@ -993,6 +998,249 @@ static inline rh_entry *rh_map_slot(rh_map *m, rh_val key, bool *created) {
 static inline rh_val rh_map_get(rh_map *m, rh_val key) { return rh_map_get_k(m, rh_to_key(key)); }
 static inline void rh_map_set(rh_map *m, rh_val key, rh_val v) { rh_map_set_k(m, rh_to_key(key), v); }
 
+// ----- typed tables -----
+//
+// The unboxed form of a keyed tmp (src/cnew/storage.js): one table per key
+// level, holding keys of one C type -- int64_t or rh_str -- and values of one
+// C type, or a child table for the next level. Columns rather than entries:
+// keys[pos] and vals[pos], in insertion order, with an open-addressed index
+// from hash to position, as rh_map has.
+//
+// Generated code works with positions. A position never changes once given --
+// nothing is deleted, and growing copies the columns in order -- so code may
+// keep one in a local across later inserts:
+//
+//   bool c; uint32_t p = rh_tab_put_s(t, key, &c);   // find or insert
+//   if (c) RH_TAB_VAL(t, uint64_t, p) = 0;            // a new entry: init
+//   RH_TAB_VAL(t, uint64_t, p) += x;                  // update
+//
+// A new entry's value is zeroed, and an entry is a key the query stored a
+// value for: there is no separate presence flag.
+//
+// Keys are typed, so a table never holds two spellings of one property: an
+// integer table holds 1, a string table "1". Boxed code sees a table through
+// rh_tabv (tag RH_TAB): rh_get, rh_iter and rh_print_val read it in place,
+// converting keys to the canonical form of map keys (an index as an integer,
+// any other name as a string); anything that would modify it -- rh_slot,
+// rh_update_init -- works on an rh_map copy, as for borrowed input objects.
+
+// the value types a table can hold (src/cnew/types.js: cTypes)
+enum {
+  RH_TV_BOOL, RH_TV_U8, RH_TV_U16, RH_TV_U32, RH_TV_U64,
+  RH_TV_I8, RH_TV_I16, RH_TV_I32, RH_TV_I64, RH_TV_F32, RH_TV_F64,
+  RH_TV_STR, // rh_str
+  RH_TV_TAB, // rh_tab *: the next key level
+};
+static const uint8_t rh_tv_size[] = {
+  sizeof(bool), 1, 2, 4, 8, 1, 2, 4, 8, sizeof(float), sizeof(double),
+  sizeof(rh_str), sizeof(struct rh_tab *),
+};
+
+// one level's type: static const in the generated code
+typedef struct rh_ttype {
+  bool str_keys;                  // rh_str keys, else int64_t
+  uint8_t val;                    // RH_TV_*
+  const struct rh_ttype *child;   // RH_TV_TAB: the next level's type
+} rh_ttype;
+
+typedef struct rh_tab {
+  const rh_ttype *ty;
+  uint32_t count, cap;
+  union { int64_t *i; rh_str *s; } keys;
+  uint32_t *hash;    // string keys: each key's hash, kept for reindexing
+  void *vals;        // cap values of ty->val's C type
+  int32_t *index;    // open-addressed, -1 empty, else a position
+  uint32_t index_cap;
+} rh_tab;
+
+// the value at a position, as an lvalue of its C type
+#define RH_TAB_VAL(t, T, pos) (((T *)(t)->vals)[pos])
+
+static inline rh_tab *rh_tab_new(const rh_ttype *ty) {
+  rh_tab *t = (rh_tab *)rh_alloc(sizeof(rh_tab));
+  t->ty = ty;
+  t->count = 0;
+  t->cap = 8;
+  if (ty->str_keys) {
+    t->keys.s = (rh_str *)rh_alloc(sizeof(rh_str) * t->cap);
+    t->hash = (uint32_t *)rh_alloc(sizeof(uint32_t) * t->cap);
+  } else {
+    t->keys.i = (int64_t *)rh_alloc(sizeof(int64_t) * t->cap);
+    t->hash = NULL;
+  }
+  t->vals = rh_alloc((size_t)rh_tv_size[ty->val] * t->cap);
+  t->index_cap = 16;
+  t->index = (int32_t *)rh_alloc(sizeof(int32_t) * t->index_cap);
+  memset(t->index, 0xff, sizeof(int32_t) * t->index_cap);
+  return t;
+}
+
+static inline uint32_t rh_tab_hash_i(int64_t k) { return (uint32_t)rh_mix64((uint64_t)k); }
+static inline uint32_t rh_tab_hash_s(rh_str k) { return (uint32_t)rh_hash_str(k.ptr, k.len); }
+
+// arena memory: a column grows into a fresh block, the old one is abandoned
+static inline void *rh_tab_regrow(void *old, size_t used, size_t size) {
+  void *p = rh_alloc(size);
+  memcpy(p, old, used);
+  return p;
+}
+
+static inline void rh_tab_reindex(rh_tab *t, uint32_t cap) {
+  int32_t *ix = (int32_t *)rh_alloc(sizeof(int32_t) * cap);
+  memset(ix, 0xff, sizeof(int32_t) * cap);
+  for (uint32_t i = 0; i < t->count; i++) {
+    uint32_t p = (t->ty->str_keys ? t->hash[i] : rh_tab_hash_i(t->keys.i[i])) & (cap - 1);
+    while (ix[p] != -1) p = (p + 1) & (cap - 1);
+    ix[p] = (int32_t)i;
+  }
+  t->index = ix;
+  t->index_cap = cap;
+}
+
+// A new entry at index slot p, its value zeroed; the caller stores the key.
+// The slow path of rh_tab_put_*.
+static inline uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
+  size_t vs = rh_tv_size[t->ty->val];
+  if (t->count == t->cap) {
+    size_t n = t->cap;
+    if (t->ty->str_keys) {
+      t->keys.s = (rh_str *)rh_tab_regrow(t->keys.s, n * sizeof(rh_str), 2 * n * sizeof(rh_str));
+      t->hash = (uint32_t *)rh_tab_regrow(t->hash, n * sizeof(uint32_t), 2 * n * sizeof(uint32_t));
+    } else {
+      t->keys.i = (int64_t *)rh_tab_regrow(t->keys.i, n * sizeof(int64_t), 2 * n * sizeof(int64_t));
+    }
+    t->vals = rh_tab_regrow(t->vals, n * vs, 2 * n * vs);
+    t->cap *= 2;
+  }
+  uint32_t pos = t->count++;
+  t->index[p] = (int32_t)pos;
+  memset((char *)t->vals + pos * vs, 0, vs);
+  return pos;
+}
+
+// The index slot of a key: the one holding its position, or the empty one
+// where it would go.
+static inline uint32_t rh_tab_probe_i(const rh_tab *t, int64_t k) {
+  uint32_t m = t->index_cap - 1, p = rh_tab_hash_i(k) & m;
+  int32_t e;
+  while ((e = t->index[p]) != -1 && t->keys.i[e] != k) p = (p + 1) & m;
+  return p;
+}
+static inline uint32_t rh_tab_probe_s(const rh_tab *t, rh_str k, uint32_t h) {
+  uint32_t m = t->index_cap - 1, p = h & m;
+  int32_t e;
+  while ((e = t->index[p]) != -1 && !(t->hash[e] == h && rh_str_eq(t->keys.s[e], k))) p = (p + 1) & m;
+  return p;
+}
+
+// The position of a key, or -1.
+static inline int32_t rh_tab_find_i(const rh_tab *t, int64_t k) {
+  return t->index[rh_tab_probe_i(t, k)];
+}
+static inline int32_t rh_tab_find_s(const rh_tab *t, rh_str k) {
+  return t->index[rh_tab_probe_s(t, k, rh_tab_hash_s(k))];
+}
+
+// The position of a key, inserting it if absent; *created reports which. A
+// string key is borrowed, as rh_map borrows it.
+static inline uint32_t rh_tab_put_i(rh_tab *t, int64_t k, bool *created) {
+  uint32_t p = rh_tab_probe_i(t, k);
+  *created = t->index[p] == -1;
+  if (!*created) return (uint32_t)t->index[p];
+  uint32_t pos = rh_tab_add(t, p);
+  t->keys.i[pos] = k;
+  if (t->count * 2 >= t->index_cap) rh_tab_reindex(t, t->index_cap * 2);
+  return pos;
+}
+static inline uint32_t rh_tab_put_s(rh_tab *t, rh_str k, bool *created) {
+  uint32_t h = rh_tab_hash_s(k), p = rh_tab_probe_s(t, k, h);
+  *created = t->index[p] == -1;
+  if (!*created) return (uint32_t)t->index[p];
+  uint32_t pos = rh_tab_add(t, p);
+  t->keys.s[pos] = k;
+  t->hash[pos] = h;
+  if (t->count * 2 >= t->index_cap) rh_tab_reindex(t, t->index_cap * 2);
+  return pos;
+}
+
+// The child table at a position of an RH_TV_TAB table, created on first use.
+static inline rh_tab *rh_tab_child(rh_tab *t, uint32_t pos) {
+  rh_tab **c = &RH_TAB_VAL(t, rh_tab *, pos);
+  if (!*c) *c = rh_tab_new(t->ty->child);
+  return *c;
+}
+
+// --- the boxed view ---
+
+// a table as an object; NULL (a child never created) is undefined
+static inline rh_val rh_tabv(rh_tab *t) {
+  if (!t) return rh_undef;
+  rh_val v = {RH_TAB, 0, {0}};
+  v.u.tab = t;
+  return v;
+}
+
+// the value at a position, boxed
+static inline rh_val rh_tab_val(const rh_tab *t, uint32_t pos) {
+  switch (t->ty->val) {
+    case RH_TV_BOOL: return rh_bool(RH_TAB_VAL(t, bool, pos));
+    case RH_TV_U8: return rh_i64(RH_TAB_VAL(t, uint8_t, pos));
+    case RH_TV_U16: return rh_i64(RH_TAB_VAL(t, uint16_t, pos));
+    case RH_TV_U32: return rh_i64(RH_TAB_VAL(t, uint32_t, pos));
+    case RH_TV_U64: return rh_u64v(RH_TAB_VAL(t, uint64_t, pos));
+    case RH_TV_I8: return rh_i64(RH_TAB_VAL(t, int8_t, pos));
+    case RH_TV_I16: return rh_i64(RH_TAB_VAL(t, int16_t, pos));
+    case RH_TV_I32: return rh_i64(RH_TAB_VAL(t, int32_t, pos));
+    case RH_TV_I64: return rh_i64(RH_TAB_VAL(t, int64_t, pos));
+    case RH_TV_F32: return rh_f64(RH_TAB_VAL(t, float, pos));
+    case RH_TV_F64: return rh_f64(RH_TAB_VAL(t, double, pos));
+    case RH_TV_STR: return rh_box_str(RH_TAB_VAL(t, rh_str, pos));
+    case RH_TV_TAB: return rh_tabv(RH_TAB_VAL(t, rh_tab *, pos));
+    default: return rh_undef;
+  }
+}
+
+// the key at a position, as a canonical map key: an integer key that is an
+// index stays an integer, any other is its name; a string key that spells
+// an index becomes the integer
+static inline rh_val rh_tab_key(const rh_tab *t, uint32_t pos) {
+  if (t->ty->str_keys) return rh_to_key(rh_box_str(t->keys.s[pos]));
+  return rh_to_key(rh_i64(t->keys.i[pos]));
+}
+
+// A string spelling an integer as String(k) would, e.g. "-1", not "-01",
+// "1.0" or "-0"; what rh_to_key leaves of an integer that is not an index.
+static inline bool rh_str_int_of(rh_str s, int64_t *out) {
+  uint32_t i = s.len > 0 && s.ptr[0] == '-' ? 1 : 0;
+  if (s.len == i || s.len - i > 19) return false;
+  if (s.ptr[i] == '0' && (s.len - i > 1 || i)) return false;
+  uint64_t d = 0;
+  for (uint32_t j = i; j < s.len; j++) {
+    if (s.ptr[j] < '0' || s.ptr[j] > '9') return false;
+    d = d * 10 + (uint64_t)(s.ptr[j] - '0');
+  }
+  if (d > (i ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX)) return false;
+  *out = i ? (int64_t)(0 - d) : (int64_t)d;
+  return true;
+}
+
+// obj[key] for any key: the property name key stands for, looked up in the
+// table's key type
+static inline rh_val rh_tab_get(const rh_tab *t, rh_val key) {
+  rh_val k = rh_to_key(key);
+  int32_t pos;
+  if (t->ty->str_keys) {
+    char buf[16];
+    pos = rh_tab_find_s(t, rh_key_name(k, buf));
+  } else {
+    int64_t i;
+    if (k.tag == RH_I64) i = k.u.i64;
+    else if (!rh_str_int_of(rh_val_str(k), &i)) return rh_undef;
+    pos = rh_tab_find_i(t, i);
+  }
+  return pos < 0 ? rh_undef : rh_tab_val(t, (uint32_t)pos);
+}
+
 // ----- arrays -----
 //
 // Backs the `array` stateful op. Arena-allocated and grown by
@@ -1099,8 +1347,8 @@ static inline rh_val rh_pure_flatten(int n, ...) {
 // same tmp3[K4] for every K5 -- and without it they would all share one map,
 // so a later update to one would be visible through all of them.
 //
-// update_init copies whatever has typeof "object": a map, a borrowed JSON
-// object (materialized, since the copy has to be mutable), an array (spread
+// update_init copies whatever has typeof "object": a map, a typed table or a
+// borrowed JSON object (materialized, since the copy has to be mutable), an array (spread
 // into index keys 0, 1, ...) and null (spread into {}). Anything else
 // comes back unchanged, matching update_init's own `return x0`.
 static inline rh_val rh_update_init(rh_val v) {
@@ -1109,6 +1357,15 @@ static inline rh_val rh_update_init(rh_val v) {
     rh_map *m = rh_map_new();
     for (uint32_t i = 0; i < src->count; i++)
       rh_map_set_k(m, src->entries[i].key, src->entries[i].val);
+    return rh_mapv(m);
+  }
+  if (v.tag == RH_TAB) {
+    rh_tab *t = v.u.tab;
+    rh_map *m = rh_map_new();
+    for (uint32_t i = 0; i < t->count; i++) {
+      rh_val x = rh_tab_val(t, i);
+      if (!rh_is_undef(x)) rh_map_set_k(m, rh_tab_key(t, i), x);
+    }
     return rh_mapv(m);
   }
   if (v.tag == RH_JSON && yyjson_is_obj(v.u.json)) {
@@ -1363,6 +1620,7 @@ static inline rh_val rh_get(rh_val obj, rh_val key) {
   if (rh_is_undef(obj) || rh_is_undef(key)) return rh_undef;
   uint32_t i;
   if (obj.tag == RH_MAP) return rh_map_get(obj.u.map, key);
+  if (obj.tag == RH_TAB) return rh_tab_get(obj.u.tab, key);
   if (obj.tag == RH_ARR) {
     if (!rh_index(key, &i) || i >= obj.u.arr->count) return rh_undef;
     return obj.u.arr->items[i];
@@ -1448,6 +1706,7 @@ static inline rh_iter rh_iter_begin(rh_val v) {
   if (v.tag == RH_JSON && yyjson_is_str(v.u.json)) v = rh_unwrap(v);
   it.obj = v;
   if (v.tag == RH_MAP) it.n = v.u.map->count;
+  else if (v.tag == RH_TAB) it.n = v.u.tab->count;
   else if (v.tag == RH_ARR) it.n = v.u.arr->count;
   else if (v.tag == RH_JSON) it.json = rh_jit_begin(v.u.json);
   return it;
@@ -1467,7 +1726,7 @@ static inline bool rh_iter_next(rh_iter *it, rh_val *key, rh_val *val) {
     it->i += cp >= 0x10000 ? 2 : 1;
     return true;
   }
-  if (it->obj.tag == RH_MAP || it->obj.tag == RH_ARR) {
+  if (it->obj.tag == RH_MAP || it->obj.tag == RH_TAB || it->obj.tag == RH_ARR) {
     // entries holding undefined are skipped, as rt.entries skips them -- a
     // slot rh_slot created but nothing filled, say. (Input containers have
     // none: JSON has no undefined.)
@@ -1478,6 +1737,9 @@ static inline bool rh_iter_next(rh_iter *it, rh_val *key, rh_val *val) {
         rh_entry *e = &it->obj.u.map->entries[i];
         v = e->val;
         *key = e->key;
+      } else if (it->obj.tag == RH_TAB) {
+        v = rh_tab_val(it->obj.u.tab, i);
+        *key = rh_tab_key(it->obj.u.tab, i);
       } else {
         v = it->obj.u.arr->items[i];
         *key = rh_i64(i);
@@ -1506,7 +1768,8 @@ static inline bool rh_iter_next(rh_iter *it, rh_val *key, rh_val *val) {
 //
 // Like JS's `obj[ix] ??= {}`, a level holding null is replaced by a fresh
 // object. A level holding a borrowed JSON object is replaced by a copy of it,
-// where JS would write into the input object itself. rt.init's `obj[ix] ??= init()` on the final slot is the caller's:
+// where JS would write into the input object itself; so is a typed table
+// (see typed tables), which only generated code writes. rt.init's `obj[ix] ??= init()` on the final slot is the caller's:
 // `if (rh_is_nullish(*p)) *p = init;`.
 
 static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
@@ -1515,8 +1778,9 @@ static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
     if (rh_is_undef(keys[i])) return NULL;
     if (cur->tag != RH_MAP) {
       if (rh_is_nullish(*cur)) *cur = rh_mapv(rh_map_new());
-      // a borrowed input object is read-only: write into a copy of it
-      else if (cur->tag == RH_JSON && yyjson_is_obj(cur->u.json)) *cur = rh_update_init(*cur);
+      // a borrowed input object or a table is read-only here: write into a
+      // copy of it
+      else if (cur->tag == RH_TAB || (cur->tag == RH_JSON && yyjson_is_obj(cur->u.json))) *cur = rh_update_init(*cur);
       else return NULL; // not an object: cannot descend
     }
     rh_entry *e = rh_map_slot(cur->u.map, keys[i], NULL);
@@ -1745,6 +2009,22 @@ static inline void rh_print_map(rh_map *m) {
   putchar('}');
 }
 
+static inline void rh_print_tab(const rh_tab *t) {
+  putchar('{');
+  bool first = true;
+  for (uint32_t i = 0; i < t->count; i++) {
+    rh_val v = rh_tab_val(t, i);
+    if (rh_is_undef(v)) continue;
+    if (!first) putchar(',');
+    first = false;
+    if (t->ty->str_keys) rh_print_str(t->keys.s[i]);
+    else printf("\"%lld\"", (long long)t->keys.i[i]);
+    putchar(':');
+    rh_print_val(v);
+  }
+  putchar('}');
+}
+
 // Walked here rather than handed to yyjson_val_write, so that borrowed numbers
 // and strings print exactly as computed ones do -- yyjson writes a real 3.0 as
 // "3.0", JSON.stringify as "3".
@@ -1791,6 +2071,7 @@ static inline void rh_print_val(rh_val v) {
     case RH_STR: rh_print_str(rh_val_str(v)); break;
     case RH_JSON: rh_print_json(v.u.json); break;
     case RH_MAP: rh_print_map(v.u.map); break;
+    case RH_TAB: rh_print_tab(v.u.tab); break;
     case RH_ARR: {
       putchar('[');
       for (uint32_t i = 0; i < v.u.arr->count; i++) {

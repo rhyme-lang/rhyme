@@ -4,9 +4,19 @@
 //   boxed    an rh_val tree walked with rh_slot. Holds anything.
 //   scalar   a tmp with no free vars, as a C local of its value's type
 //            (c-codegen.js, "scalar tmps")
-//   table    a tmp keyed by its free vars, as a typed hash table (rh_tab,
-//            nested per key) of values of one type. Planned, not emitted
-//            yet: codegen keeps these boxed.
+//   table    a typed hash table (rh_tab in rhyme_rt.h, one level per key)
+//            of values of one type. Two kinds:
+//            - a tmp keyed by its free vars (an aggregate per group)
+//            - a result object that optimizer.elimCopies made the dest of
+//              one aggregate: keyed by the aggregate's dest path, its fre
+//              empty (see result tables)
+//   stored   an aggregate, or a copy nesting it, that elimCopies stores in a
+//            result table: { tmp, level }, the table and how many of its
+//            keys lead to it (the aggregate's values are at the last level,
+//            a copy's objects are the child tables at its level)
+//
+// Tables are planned only with settings.tables = true; otherwise they stay
+// boxed, as "tables: false".
 //
 // A tmp is unboxed only when every part has a concrete type (cnew/types.js
 // unboxedType): its value a number or boolean and, for a table, each key an
@@ -21,6 +31,9 @@
 // Reads of a tmp are always `ref` nodes indexed by all its free vars, so a
 // scalar or table tmp is only ever read one value at a time; no use needs it
 // as a whole object. Its value is boxed where a boxed consumer reads it.
+// A result table is the exception: it is an object, read whole as well (the
+// query's result, a generator, a get with a computed key), through its boxed
+// view, rh_tabv.
 //
 // settings.unbox = false keeps everything boxed.
 
@@ -84,13 +97,68 @@ let planTmp = (q, filters) => {
   }
 
   if (keys.length == 0) return { storage: "scalar", value: val }
+  // an entry of a table exists exactly when its value is present; all's
+  // value can go missing again, which would need a flag per entry
+  if (q.op == "all") return boxed("all in a table")
   return { storage: "table", keys, value: val }
+}
+
+// ----- result tables -----
+//
+// optimizer.elimCopies stores an aggregate in the object its copy would have
+// built, the copy's root R: `{ data.*A.key: sum(data.*A.value) }` stores
+// tmp0 = sum(..) at tmp1[K0], and tmp1 = {}{ K0: tmp0[K0] } keeps only its
+// init, {}. Nested group-bys store each level's copy in R too.
+//
+// R is a table when it holds one aggregate, a leaf, under a chain of copies
+// one key each: R's keys are the leaf's dest path, and the leaf and copies
+// are stored in it. The leaf must be a table value as an aggregate of its own
+// would be, keyed by that path.
+
+// why root r cannot be a table, or null; members: the tmps stored in it
+let resultTableRefusal = (assignments, filters, r, members) => {
+  let root = assignments[r]
+  if (root.fre.length > 0) return "keyed by " + root.fre.join(", ")
+  // the copies nesting the leaf are updates elimCopies eliminated; anything
+  // else stored in r is a leaf
+  let leaves = members.filter(i => !assignments[i].elimUpdate)
+  if (leaves.length != 1) return `${leaves.length} aggregates stored in it`
+  let leaf = assignments[leaves[0]]
+  let path = leaf.dest.path
+  // each copy is one key below the one before, on the leaf's path
+  let copies = members.filter(i => i != leaves[0]).map(i => assignments[i].dest.path)
+  let nests = copies.length == path.length - 1 &&
+    copies.every(p => p.length < path.length && p.every((v, j) => v == path[j])) &&
+    new Set(copies.map(p => p.length)).size == copies.length
+  if (!nests) return "copies do not nest on tmp" + leaves[0] + "'s path"
+  let plan = planTmp({ ...leaf, dest: undefined, fre: path }, filters)
+  if (plan.storage != "table") return `tmp${leaves[0]}: ${plan.reason}`
+  return null
+}
+
+// result tables, as entries to replace in plans
+let planResultTables = (assignments, filters, plans) => {
+  let members = {}
+  assignments.forEach((q, i) => { if (q.dest) (members[q.dest.tmp] ??= []).push(i) })
+  for (let [r, ms] of Object.entries(members)) {
+    r = Number(r)
+    let why = resultTableRefusal(assignments, filters, r, ms)
+    if (why) { plans[r] = { storage: "boxed", reason: "result table: " + why }; continue }
+    let leaf = ms.find(i => !assignments[i].elimUpdate)
+    let { keys, value } = planTmp({ ...assignments[leaf], dest: undefined, fre: assignments[leaf].dest.path }, filters)
+    plans[r] = { storage: "table", keys, value }
+    for (let i of ms) plans[i] = { storage: "stored", tmp: r, level: assignments[i].dest.path.length }
+  }
 }
 
 // ir: simple-eval's backendIR (settings, filters, assignments)
 let planStorage = ir => {
-  let off = ir.settings?.unbox === false
-  return ir.assignments.map(q => off ? { storage: "boxed", reason: "unbox: false" } : planTmp(q, ir.filters))
+  if (ir.settings?.unbox === false) return ir.assignments.map(() => ({ storage: "boxed", reason: "unbox: false" }))
+  let plans = ir.assignments.map(q => planTmp(q, ir.filters))
+  if (ir.settings?.tables !== true)
+    return plans.map(p => p.storage == "table" ? { storage: "boxed", reason: "tables: false" } : p)
+  planResultTables(ir.assignments, ir.filters, plans)
+  return plans
 }
 
 module.exports = { planStorage }
