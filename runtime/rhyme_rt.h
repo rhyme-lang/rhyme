@@ -44,6 +44,26 @@
 
 #include "yyjson.h"
 
+// ----- inlining -----
+//
+// Generated code is one main() whose inner loops call the runtime per row:
+// a loop step (rh_jit_next_*), field reads (rh_jget, rh_j_<type>), table
+// lookups (rh_tab_put_*, rh_tab_find_*). The compiler inlines by size, and
+// main() is large, so it leaves some of those as calls when their bodies
+// carry rare paths -- an error report, an index build, a table's growth.
+// So the per-row functions are RH_HOT, always inlined, and kept small: their
+// rare paths are RH_OUT_OF_LINE functions, and a schema violation, which
+// ends the program, RH_FAIL.
+#if defined(__GNUC__) || defined(__clang__)
+#define RH_HOT static inline __attribute__((always_inline))
+#define RH_OUT_OF_LINE static inline __attribute__((noinline))
+#define RH_FAIL static inline __attribute__((noinline, cold, noreturn))
+#else
+#define RH_HOT static inline
+#define RH_OUT_OF_LINE static inline
+#define RH_FAIL static inline
+#endif
+
 // ----- arena -----
 
 typedef struct rh_chunk {
@@ -1075,8 +1095,8 @@ static inline rh_tab *rh_tab_new(const rh_ttype *ty) {
   return t;
 }
 
-static inline uint32_t rh_tab_hash_i(int64_t k) { return (uint32_t)rh_mix64((uint64_t)k); }
-static inline uint32_t rh_tab_hash_s(rh_str k) { return (uint32_t)rh_hash_str(k.ptr, k.len); }
+RH_HOT uint32_t rh_tab_hash_i(int64_t k) { return (uint32_t)rh_mix64((uint64_t)k); }
+RH_HOT uint32_t rh_tab_hash_s(rh_str k) { return (uint32_t)rh_hash_str(k.ptr, k.len); }
 
 // arena memory: a column grows into a fresh block, the old one is abandoned
 static inline void *rh_tab_regrow(void *old, size_t used, size_t size) {
@@ -1085,7 +1105,7 @@ static inline void *rh_tab_regrow(void *old, size_t used, size_t size) {
   return p;
 }
 
-static inline void rh_tab_reindex(rh_tab *t, uint32_t cap) {
+RH_OUT_OF_LINE void rh_tab_reindex(rh_tab *t, uint32_t cap) {
   int32_t *ix = (int32_t *)rh_alloc(sizeof(int32_t) * cap);
   memset(ix, 0xff, sizeof(int32_t) * cap);
   for (uint32_t i = 0; i < t->count; i++) {
@@ -1099,7 +1119,7 @@ static inline void rh_tab_reindex(rh_tab *t, uint32_t cap) {
 
 // A new entry at index slot p, its value zeroed; the caller stores the key.
 // The slow path of rh_tab_put_*.
-static inline uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
+RH_OUT_OF_LINE uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
   size_t vs = rh_tv_size[t->ty->val];
   if (t->count == t->cap) {
     size_t n = t->cap;
@@ -1120,13 +1140,13 @@ static inline uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
 
 // The index slot of a key: the one holding its position, or the empty one
 // where it would go.
-static inline uint32_t rh_tab_probe_i(const rh_tab *t, int64_t k) {
+RH_HOT uint32_t rh_tab_probe_i(const rh_tab *t, int64_t k) {
   uint32_t m = t->index_cap - 1, p = rh_tab_hash_i(k) & m;
   int32_t e;
   while ((e = t->index[p]) != -1 && t->keys.i[e] != k) p = (p + 1) & m;
   return p;
 }
-static inline uint32_t rh_tab_probe_s(const rh_tab *t, rh_str k, uint32_t h) {
+RH_HOT uint32_t rh_tab_probe_s(const rh_tab *t, rh_str k, uint32_t h) {
   uint32_t m = t->index_cap - 1, p = h & m;
   int32_t e;
   while ((e = t->index[p]) != -1 && !(t->hash[e] == h && rh_str_eq(t->keys.s[e], k))) p = (p + 1) & m;
@@ -1134,16 +1154,16 @@ static inline uint32_t rh_tab_probe_s(const rh_tab *t, rh_str k, uint32_t h) {
 }
 
 // The position of a key, or -1.
-static inline int32_t rh_tab_find_i(const rh_tab *t, int64_t k) {
+RH_HOT int32_t rh_tab_find_i(const rh_tab *t, int64_t k) {
   return t->index[rh_tab_probe_i(t, k)];
 }
-static inline int32_t rh_tab_find_s(const rh_tab *t, rh_str k) {
+RH_HOT int32_t rh_tab_find_s(const rh_tab *t, rh_str k) {
   return t->index[rh_tab_probe_s(t, k, rh_tab_hash_s(k))];
 }
 
 // The position of a key, inserting it if absent; *created reports which. A
 // string key is borrowed, as rh_map borrows it.
-static inline uint32_t rh_tab_put_i(rh_tab *t, int64_t k, bool *created) {
+RH_HOT uint32_t rh_tab_put_i(rh_tab *t, int64_t k, bool *created) {
   uint32_t p = rh_tab_probe_i(t, k);
   *created = t->index[p] == -1;
   if (!*created) return (uint32_t)t->index[p];
@@ -1152,7 +1172,7 @@ static inline uint32_t rh_tab_put_i(rh_tab *t, int64_t k, bool *created) {
   if (t->count * 2 >= t->index_cap) rh_tab_reindex(t, t->index_cap * 2);
   return pos;
 }
-static inline uint32_t rh_tab_put_s(rh_tab *t, rh_str k, bool *created) {
+RH_HOT uint32_t rh_tab_put_s(rh_tab *t, rh_str k, bool *created) {
   uint32_t h = rh_tab_hash_s(k), p = rh_tab_probe_s(t, k, h);
   *created = t->index[p] == -1;
   if (!*created) return (uint32_t)t->index[p];
@@ -1164,7 +1184,7 @@ static inline uint32_t rh_tab_put_s(rh_tab *t, rh_str k, bool *created) {
 }
 
 // The child table at a position of an RH_TV_TAB table, created on first use.
-static inline rh_tab *rh_tab_child(rh_tab *t, uint32_t pos) {
+RH_HOT rh_tab *rh_tab_child(rh_tab *t, uint32_t pos) {
   rh_tab **c = &RH_TAB_VAL(t, rh_tab *, pos);
   if (!*c) *c = rh_tab_new(t->ty->child);
   return *c;
@@ -1538,11 +1558,9 @@ static inline rh_jidx *rh_jidx_of(yyjson_val *c) {
   return x;
 }
 
-// element i of a JSON array, or NULL
-static inline yyjson_val *rh_json_arr_at(yyjson_val *a, uint32_t i) {
+// element i of a large, nested JSON array (rh_json_arr_at), through its index
+RH_OUT_OF_LINE yyjson_val *rh_json_arr_at_large(yyjson_val *a, uint32_t i) {
   size_t n = yyjson_arr_size(a);
-  if (i >= n) return NULL;
-  if (n <= RH_JIDX_MIN || unsafe_yyjson_arr_is_flat(a)) return yyjson_arr_get(a, i);
   rh_jidx *x = rh_jidx_of(a);
   if (!x->elems) {
     x->work += (size_t)i + 1;
@@ -1553,6 +1571,14 @@ static inline yyjson_val *rh_json_arr_at(yyjson_val *a, uint32_t i) {
     yyjson_arr_foreach(a, idx, max, e) x->elems[idx] = e;
   }
   return x->elems[i];
+}
+
+// element i of a JSON array, or NULL
+RH_HOT yyjson_val *rh_json_arr_at(yyjson_val *a, uint32_t i) {
+  size_t n = yyjson_arr_size(a);
+  if (i >= n) return NULL;
+  if (n <= RH_JIDX_MIN || unsafe_yyjson_arr_is_flat(a)) return yyjson_arr_get(a, i);
+  return rh_json_arr_at_large(a, i);
 }
 
 // yyjson_obj_getn's linear search -- the first member named `name`, or
@@ -1568,10 +1594,9 @@ static inline yyjson_val *rh_json_obj_scan(yyjson_val *o, const char *name, uint
   return NULL;
 }
 
-// member `name` of a JSON object, or NULL
-static inline yyjson_val *rh_json_obj_get(yyjson_val *o, const char *name, uint32_t len) {
+// member `name` of a large JSON object (rh_json_obj_get), through its index
+RH_OUT_OF_LINE yyjson_val *rh_json_obj_get_large(yyjson_val *o, const char *name, uint32_t len) {
   size_t n = yyjson_obj_size(o);
-  if (n <= RH_JIDX_MIN) return yyjson_obj_getn(o, name, len);
   rh_jidx *x = rh_jidx_of(o);
   if (!x->slots) {
     yyjson_val *v = rh_json_obj_scan(o, name, len, &x->work);
@@ -1598,6 +1623,12 @@ static inline yyjson_val *rh_json_obj_get(yyjson_val *o, const char *name, uint3
     if (x->slots[j].hash == h && x->slots[j].len == len && !memcmp(x->slots[j].name, name, len))
       return x->slots[j].val;
   return NULL;
+}
+
+// member `name` of a JSON object, or NULL
+RH_HOT yyjson_val *rh_json_obj_get(yyjson_val *o, const char *name, uint32_t len) {
+  if (yyjson_obj_size(o) <= RH_JIDX_MIN) return yyjson_obj_getn(o, name, len);
+  return rh_json_obj_get_large(o, name, len);
 }
 
 // j[key] on a borrowed JSON object or array, as obj[key] reads it: NULL when
@@ -1675,7 +1706,7 @@ static inline rh_jit rh_jit_begin(yyjson_val *c) {
 
 // the next entry: an array element and its index (*name NULL), or an object
 // member and its name node
-static inline bool rh_jit_step(rh_jit *it, yyjson_val **name, size_t *i, yyjson_val **val) {
+RH_HOT bool rh_jit_step(rh_jit *it, yyjson_val **name, size_t *i, yyjson_val **val) {
   if (!it->c) return false;
   if (it->arr) {
     yyjson_val *e = yyjson_arr_iter_next(&it->at.arr);
@@ -1799,14 +1830,14 @@ static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
 // type aborts (rh_schema_fail). Missing values are not violations where the
 // schema allows them; the reads take `req`, whether the value must be there.
 
-static inline void rh_schema_fail(const char *want, yyjson_val *j) {
+RH_FAIL void rh_schema_fail(const char *want, yyjson_val *j) {
   fprintf(stderr, "rhyme: input does not match schema: expected %s, got %s\n", want,
           j ? yyjson_get_type_desc(j) : "nothing");
   exit(1);
 }
 
 // The integer a JSON number holds, if it holds one; an integral real counts.
-static inline bool rh_j_int64(yyjson_val *j, int64_t *out) {
+RH_HOT bool rh_j_int64(yyjson_val *j, int64_t *out) {
   if (yyjson_is_sint(j)) { *out = yyjson_get_sint(j); return true; }
   if (yyjson_is_uint(j)) {
     uint64_t u = yyjson_get_uint(j);
@@ -1827,7 +1858,7 @@ static inline bool rh_j_int64(yyjson_val *j, int64_t *out) {
 // NULL j is 0 (the caller tracks presence), or a violation if req. A number
 // out of the type's range is a violation, not wrapped around.
 #define RH_J_INT(NAME, T, LO, HI)                                       \
-  static inline T rh_j_##NAME(yyjson_val *j, bool req) {                \
+  RH_HOT T rh_j_##NAME(yyjson_val *j, bool req) {                       \
     int64_t v;                                                          \
     if (!j) {                                                           \
       if (req) rh_schema_fail(#NAME, j);                                \
@@ -1846,7 +1877,7 @@ RH_J_INT(i32, int32_t, INT32_MIN, INT32_MAX)
 RH_J_INT(i64, int64_t, INT64_MIN, INT64_MAX)
 #undef RH_J_INT
 
-static inline uint64_t rh_j_u64(yyjson_val *j, bool req) {
+RH_HOT uint64_t rh_j_u64(yyjson_val *j, bool req) {
   if (!j) {
     if (req) rh_schema_fail("u64", j);
     return 0;
@@ -1862,7 +1893,7 @@ static inline uint64_t rh_j_u64(yyjson_val *j, bool req) {
   return 0;
 }
 
-static inline double rh_j_f64(yyjson_val *j, bool req) {
+RH_HOT double rh_j_f64(yyjson_val *j, bool req) {
   if (!j) {
     if (req) rh_schema_fail("f64", j);
     return 0;
@@ -1871,7 +1902,7 @@ static inline double rh_j_f64(yyjson_val *j, bool req) {
   return yyjson_get_num(j);
 }
 
-static inline float rh_j_f32(yyjson_val *j, bool req) {
+RH_HOT float rh_j_f32(yyjson_val *j, bool req) {
   if (!j) {
     if (req) rh_schema_fail("f32", j);
     return 0;
@@ -1883,7 +1914,7 @@ static inline float rh_j_f32(yyjson_val *j, bool req) {
   return (float)f;
 }
 
-static inline bool rh_j_boolean(yyjson_val *j, bool req) {
+RH_HOT bool rh_j_boolean(yyjson_val *j, bool req) {
   if (!j) {
     if (req) rh_schema_fail("boolean", j);
     return false;
@@ -1893,7 +1924,7 @@ static inline bool rh_j_boolean(yyjson_val *j, bool req) {
 }
 
 // a string: missing is the NULL pointer, as in every rh_str
-static inline rh_str rh_j_str(yyjson_val *j, bool req) {
+RH_HOT rh_str rh_j_str(yyjson_val *j, bool req) {
   if (!j) {
     if (req) rh_schema_fail("string", j);
     return rh_no_str;
@@ -1902,47 +1933,57 @@ static inline rh_str rh_j_str(yyjson_val *j, bool req) {
   return rh_jstr(j);
 }
 
+// (the uncommon cases of rh_jget / rh_jat, out of line: j not an object /
+// not an array, or i not an index of it)
+RH_OUT_OF_LINE yyjson_val *rh_jget_other(yyjson_val *j, const char *name, uint32_t len) {
+  return rh_json_get(j, rh_strv(name, len));
+}
+RH_OUT_OF_LINE yyjson_val *rh_jat_other(yyjson_val *j, int64_t i) {
+  return rh_json_get(j, rh_i64(i));
+}
 // rh_json_get with a typed key: a name, a string, an integer. A name in an
 // object -- a field read, typed code's most frequent step -- goes straight
 // to the member lookup rh_json_get would make.
-static inline yyjson_val *rh_jget(yyjson_val *j, const char *name, uint32_t len) {
+RH_HOT yyjson_val *rh_jget(yyjson_val *j, const char *name, uint32_t len) {
   if (j && yyjson_is_obj(j)) return rh_json_obj_get(j, name, len);
-  return rh_json_get(j, rh_strv(name, len));
+  return rh_jget_other(j, name, len);
 }
-static inline yyjson_val *rh_jget_s(yyjson_val *j, rh_str k) {
+RH_HOT yyjson_val *rh_jget_s(yyjson_val *j, rh_str k) {
   return k.ptr ? rh_jget(j, k.ptr, k.len) : NULL;
 }
-static inline yyjson_val *rh_jat(yyjson_val *j, int64_t i) {
-  return rh_json_get(j, rh_i64(i));
+RH_HOT yyjson_val *rh_jat(yyjson_val *j, int64_t i) {
+  if (j && yyjson_is_arr(j) && i >= 0 && i <= UINT32_MAX) return rh_json_arr_at(j, (uint32_t)i);
+  return rh_jat_other(j, i);
 }
 
 // Typed loops over a borrowed JSON container (rh_jit): _i yields the key as
 // an integer (an array index, or an object member's name as a number,
 // rh_name_num), _s as a string (a member's name, or an array index rendered).
-static inline bool rh_jit_next_i(rh_jit *it, int64_t *key, yyjson_val **val) {
+// (an object member's name as an integer key, an array index as a string
+// key: out of line)
+RH_OUT_OF_LINE int64_t rh_jit_name_int(yyjson_val *name) {
+  double d = rh_name_num(rh_jstr(name));
+  if (!rh_is_int64(d)) rh_schema_fail("an integer key", name);
+  return (int64_t)d;
+}
+RH_OUT_OF_LINE rh_str rh_jit_index_str(size_t i) {
+  char *s = (char *)rh_alloc(24);
+  return rh_str_lit(s, (uint32_t)snprintf(s, 24, "%zu", i));
+}
+
+RH_HOT bool rh_jit_next_i(rh_jit *it, int64_t *key, yyjson_val **val) {
   yyjson_val *name;
   size_t i;
   if (!rh_jit_step(it, &name, &i, val)) return false;
-  if (!name) {
-    *key = (int64_t)i;
-    return true;
-  }
-  double d = rh_name_num(rh_jstr(name));
-  if (!rh_is_int64(d)) rh_schema_fail("an integer key", name);
-  *key = (int64_t)d;
+  *key = name ? rh_jit_name_int(name) : (int64_t)i;
   return true;
 }
 
-static inline bool rh_jit_next_s(rh_jit *it, rh_str *key, yyjson_val **val) {
+RH_HOT bool rh_jit_next_s(rh_jit *it, rh_str *key, yyjson_val **val) {
   yyjson_val *name;
   size_t i;
   if (!rh_jit_step(it, &name, &i, val)) return false;
-  if (name) {
-    *key = rh_jstr(name);
-    return true;
-  }
-  char *s = (char *)rh_alloc(24);
-  *key = rh_str_lit(s, (uint32_t)snprintf(s, 24, "%zu", i));
+  *key = name ? rh_jstr(name) : rh_jit_index_str(i);
   return true;
 }
 
