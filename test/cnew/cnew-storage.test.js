@@ -8,11 +8,12 @@ const { typing } = require("../../src/typing")
 
 let schema = typing.parseType`{data: {*u32: {key: string, cat: u32, value: u32, f: f64, m: u32 | string}}}`
 
-// the plan for a query: compiled by the js backend, which builds the same IR.
-// Copy elimination is off, so that a grouped aggregate is planned on its own
-// (see the last test for it on)
+// the plan for a query, with tables on: compiled by the js backend, which
+// builds the same IR. Copy elimination is off, so that a grouped aggregate is
+// planned on its own (see result tables for it on)
 let plan = (q, settings = {}) => {
-  let f = compile(rh([q]), { schema, elimCopies: false, ...settings })
+  settings = { elimCopies: false, tables: true, ...settings }
+  let f = compile(rh([q]), { schema, ...settings })
   let ir = { ...f.explain.ir, settings }
   return planStorage(ir)
 }
@@ -70,8 +71,53 @@ test("what stays boxed, and why", () => {
   expect(plan("sum(data.*A.value)", { unbox: false })).toEqual([{ storage: "boxed", reason: "unbox: false" }])
 })
 
-test("an aggregate stored in its copy's place (elimCopies) is its dest's storage", () => {
-  let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { elimCopies: true })
-  expect(t0).toEqual({ storage: "boxed", reason: "stored in tmp1" })
+test("tables only with settings.tables", () => {
+  let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { tables: false })
+  expect(t0).toEqual({ storage: "boxed", reason: "tables: false" })
   expect(t1).toEqual({ storage: "boxed", reason: "object construction" })
+  // scalars do not depend on it
+  expect(plan("sum(data.*A.value)", { tables: false })).toEqual([{ storage: "scalar", value: "u64" }])
+  // all's value can go missing again: no table for it
+  expect(plan("{ data.*A.key: all(data.*A.value > 1) }")[0]).toEqual({ storage: "boxed", reason: "all in a table" })
+})
+
+// result tables: with elimCopies on, a group-by's result object holds the
+// aggregate, and is the table
+let planResult = q => plan(q, { elimCopies: true })
+
+test("a group-by's result is a table its aggregate is stored in", () => {
+  expect(planResult("{ data.*A.key: sum(data.*A.value) }")).toEqual([
+    { storage: "stored", tmp: 1, level: 1 },
+    { storage: "table", keys: [expect.stringMatching(/: string$/)], value: "u64" },
+  ])
+})
+
+test("a nested group-by is one table, a level per key", () => {
+  // tmp0[K1,K0] = count; tmp1[K1] = {}{K0: tmp0[..]}; tmp2 = {}{K1: tmp1[K1]}
+  let [leaf, copy, root] = planResult("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }")
+  expect(root).toMatchObject({ storage: "table", value: "u64" })
+  expect(root.keys.map(k => k.split(": ")[1])).toEqual(["string", "u32"])
+  // the values are at level 2, the inner objects are the child tables at 1
+  expect(leaf).toEqual({ storage: "stored", tmp: 2, level: 2 })
+  expect(copy).toEqual({ storage: "stored", tmp: 2, level: 1 })
+})
+
+test("results that are not tables, and why", () => {
+  let why = q => planResult(q).find(p => p.reason?.startsWith("result table"))?.reason
+  expect(why("{ data.*A.key: array(data.*A.value) }")).toBe("result table: tmp0: collection reducer array")
+  expect(why("{ data.*A.f: sum(data.*A.value) }")).toBe("result table: tmp0: key K0: f64")
+  // a record under each key: object construction, for now
+  expect(why("{ data.*A.key: { total: sum(data.*A.value) } }")).toBe("result table: tmp1: object construction")
+  // what is stored in a result that is not a table stays boxed
+  expect(planResult("{ data.*A.key: array(data.*A.value) }")[0]).toEqual({ storage: "boxed", reason: "stored in tmp1" })
+})
+
+test("aggregates a computed value reads stay tables of their own", () => {
+  // the average: two tables, and a third for the quotient, read by a copy
+  // that is not eliminated (its value may be undefined)
+  let [sum, count, avg, res] = planResult("{ data.*A.key: sum(data.*A.value) / count(data.*A.value) }")
+  expect(sum).toMatchObject({ storage: "table", value: "u64" })
+  expect(count).toMatchObject({ storage: "table", value: "u64" })
+  expect(avg).toMatchObject({ storage: "table", value: "f64" })
+  expect(res).toEqual({ storage: "boxed", reason: "object construction" })
 })
