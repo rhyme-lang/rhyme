@@ -15,8 +15,7 @@
 //            keys lead to it (the aggregate's values are at the last level,
 //            a copy's objects are the child tables at its level)
 //
-// Tables are planned only with settings.tables = true; otherwise they stay
-// boxed, as "tables: false".
+// settings.tables = false keeps tables boxed, as "tables: false".
 //
 // A tmp is unboxed only when every part has a concrete type (cnew/types.js
 // unboxedType): its value a number or boolean and, for a table, each key an
@@ -32,8 +31,9 @@
 // scalar or table tmp is only ever read one value at a time; no use needs it
 // as a whole object. Its value is boxed where a boxed consumer reads it.
 // A result table is the exception: it is an object, read whole as well (the
-// query's result, a generator, a get with a computed key), through its boxed
-// view, rh_tabv.
+// query's result, a generator, a get with a computed key) -- typed where the
+// key's type fits a level (c-codegen.js, reading tables), otherwise through
+// its boxed view, rh_tabv.
 //
 // settings.unbox = false keeps everything boxed.
 
@@ -115,6 +115,10 @@ let planTmp = (q, filters) => {
 // are stored in it. The leaf must be a table value as an aggregate of its own
 // would be, keyed by that path.
 
+// the constant {}
+let isEmptyObject = q => q.key == "const" && typeof q.op == "object" && q.op !== null &&
+  !Array.isArray(q.op) && Object.keys(q.op).length == 0
+
 // why root r cannot be a table, or null; members: the tmps stored in it
 let resultTableRefusal = (assignments, filters, r, members) => {
   let root = assignments[r]
@@ -131,6 +135,11 @@ let resultTableRefusal = (assignments, filters, r, members) => {
     copies.every(p => p.length < path.length && p.every((v, j) => v == path[j])) &&
     new Set(copies.map(p => p.length)).size == copies.length
   if (!nests) return "copies do not nest on tmp" + leaves[0] + "'s path"
+  // each copy's init (r's own too) is a new empty object, which the table's
+  // level is: a child table, or the table itself
+  let starts = [r, ...members.filter(i => i != leaves[0])].map(i => assignments[i])
+  if (!starts.every(q => q.key == "update" && isEmptyObject(q.arg[0])))
+    return "a copy starts from a non-empty object"
   let plan = planTmp({ ...leaf, dest: undefined, fre: path }, filters)
   if (plan.storage != "table") return `tmp${leaves[0]}: ${plan.reason}`
   return null
@@ -155,7 +164,7 @@ let planResultTables = (assignments, filters, plans) => {
 let planStorage = ir => {
   if (ir.settings?.unbox === false) return ir.assignments.map(() => ({ storage: "boxed", reason: "unbox: false" }))
   let plans = ir.assignments.map(q => planTmp(q, ir.filters))
-  if (ir.settings?.tables !== true)
+  if (ir.settings?.tables === false)
     return plans.map(p => p.storage == "table" ? { storage: "boxed", reason: "tables: false" } : p)
   planResultTables(ir.assignments, ir.filters, plans)
   return plans

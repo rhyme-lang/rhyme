@@ -19,8 +19,10 @@
 // JS semantics. Values cross between the two at asBoxed and asType.
 //
 // tmps live where the storage plan of cnew/storage.js puts them: a scalar
-// tmp (no free vars, a typed reducer) is a C local (see "scalar tmps"); the
-// rest are still boxed, rh_vals walked with rh_slot. Common subexpressions
+// tmp (no free vars, a typed reducer) is a C local, a keyed one -- or a
+// result object holding one -- a typed table, rh_tab
+// (see "scalar and table tmps"); the rest are still boxed, rh_vals walked
+// with rh_slot. Common subexpressions
 // (gets, refs, pure ops) are computed once per block (see "common
 // subexpressions" below), and each input file is parsed once.
 //
@@ -41,9 +43,12 @@
 //
 //   tmp_i[fre...]       rh_val tmp<i> = rh_undef, a slot path walked with rh_slot;
 //                       a scalar tmp: T tmp<i> (+ bool tmp<i>_p), updated inline
+//                       a table tmp: rh_tab *tmp<i>, rh_tab_put_* / rh_tab_find_*
+//                       per key, the value RH_TAB_VAL(t, T, pos), updated inline
 //   loop over g         rh_iter, rh_iter_next binding the key var and gen<i>;
 //                       over typed JSON: rh_jit, the key a C integer or rh_str
-//                       and gen<i> a yyjson_val*
+//                       and gen<i> a yyjson_val*; over a table: a loop over
+//                       positions, gen<i> the value or the child table
 //   filter on bound v   gen<i> = g[v]; if (<gen<i> present>)
 //   input, loadJSON     yyjson_val *inp_j / in<k>_j and rh_val inp / in<k>,
 //                       parsed once at the top of main()
@@ -100,8 +105,8 @@ let isDeepVarStr = s => s.startsWith("**")
 //
 // Temporary locals -- iterators, slot pointers, values, shared subexpressions
 // -- have no source name and get a counter instead (it0, p1, v2, e3, ...),
-// unique across main(). No cVar starts with it, p, v or e (user vars become
-// x..., loopgen's are K<n> / D<n>).
+// unique across main(). No cVar starts with it, p, v, e, c, q or t (user
+// vars become x..., loopgen's are K<n> / D<n>).
 
 let newCtx = () => ({ names: 0 })
 
@@ -594,9 +599,12 @@ let emitDomref = (q, scope) => {
 
 // ref: tmp<i> indexed by the assignment's free vars, as rh_get chains:
 //   tmp1[K1]  ->  rh_get(tmp1, K1)
-// A scalar tmp (see scalar tmps) is its local.
+// A scalar tmp (see scalar and table tmps) is its local, a table tmp read
+// through the table.
 let emitRef = (q, scope) => {
   if (isScalarTmp(q.op)) return scalarTmpValue(q.op)
+  if (isTableTmp(q.op)) return tableValue(q.op, scope)
+  if (storage[q.op].storage == "stored") throw new Error("c-new: internal: read of tmp" + q.op + ", stored in tmp" + storage[q.op].tmp)
   let e = root(tmpSym(q.op), [HEAP])
   for (let v of assignments[q.op].fre)
     e = boxedCall(scope, "rh_get", [e, emitVarName(v, scope)])
@@ -613,7 +621,7 @@ let emitGet = (q, scope) => {
   if (e2.key == "var" && isDeepVarStr(e2.op)) todo("deep get", q)
   let src = emitExpr(e1, scope)
   let key = typedKey(scope, emitExpr(e2, scope))
-  return getValue(src, key)
+  return (src.repr == REPR.TAB && tabGet(scope, src, key)) || getValue(src, key)
 }
 
 // genref: hard mode (extractFiltersHard), where extract3 replaces a filter's
@@ -790,17 +798,28 @@ let emitUpdateValue = (q, cur, scope) => {
 }
 
 
-// ----- scalar tmps -----
+// ----- scalar and table tmps -----
 //
-// A tmp with no free vars that the storage plan (cnew/storage.js) makes a
-// scalar is a C local of its value's type, updated by an inline reducer:
+// A tmp the storage plan (cnew/storage.js) unboxes holds its state in C
+// types, updated by an inline reducer:
 //
-//   T tmp<i>          the state: a number or boolean, or an rh_str
-//   bool tmp<i>_p     its presence, for a reducer that can be empty -- one
-//                     with no init (first, last, single, any, maybe mode) --
-//                     and for all. An rh_str is missing as NULL instead.
+//   scalar   (no free vars) a C local of its value's type
+//              T tmp<i>          the state: a number or boolean, or an rh_str
+//              bool tmp<i>_p     its presence, for a reducer that can be
+//                                empty -- one with no init (first, last,
+//                                single, any, maybe mode) -- and for all. An
+//                                rh_str is missing as NULL instead.
+//   table    an rh_tab, one level per key (rhyme_rt.h, typed tables)
+//              static const rh_ttype tt<i>_<level> = { str_keys, RH_TV_*, child };
+//              rh_tab *tmp<i> = rh_tab_new(&tt<i>_0);
+//            An entry exists exactly when its value is present, so a table
+//            needs no flag: an update puts the key only once the value is
+//            there, and `created` tells a new entry (no value yet) as !_p does.
+//   stored   (an aggregate elimCopies stored in a result table, and the
+//            copies nesting it) nothing of its own: loopgen already aims its
+//            statements at the table, with the dest path as fre
 //
-// The reducers of rt.stateful, in the state's type:
+// The reducers of rt.stateful, on a state `cell` in the state's type:
 //
 //   sum, product, count   start at 0 / 1 / 0 and skip missing values (and,
 //                         as js, NaN in a float sum or product)
@@ -808,11 +827,12 @@ let emitUpdateValue = (q, cur, scope) => {
 //                         and take a value unless the state is <= / >= it,
 //                         as js (so a NaN value is taken)
 //   first, any            keep the first value present; last, single the last
-//   all                   true, until a value is missing
+//   all                   true, until a value is missing (scalars only)
 //
 // Overflow is not handled, as elsewhere in typed code.
 
 let isScalarTmp = i => storage[i].storage == "scalar"
+let isTableTmp = i => storage[i].storage == "table"
 
 // does the state of tmp i need a presence flag?
 let hasFlag = i => storage[i].value != "string" && (!initRequired(assignments[i]) || assignments[i].op == "all")
@@ -845,14 +865,73 @@ const typeMax = {
   f32: "INFINITY", f64: "INFINITY",
 }
 
+// the start value of a reducer with an init, in the state's type t
+let startValue = (q, t) => {
+  let s = { sum: "0", product: "1", count: "0", all: "true", min: typeMax[t], max: typeMin[t] }[q.op]
+  if (s === undefined) throw new Error("c-new: internal: no start value for " + q.op)
+  return s
+}
+
 // init tmp<i>: the reducer's start value, and present
 let emitScalarInit = (i, buf) => {
-  let q = assignments[i]
-  let s = tmpSym(i)
-  let start = { sum: "0", product: "1", count: "0", all: "true",
-    min: typeMax[storage[i].value], max: typeMin[storage[i].value] }[q.op]
-  c.stmt(buf)(c.assign(s, start))
-  if (hasFlag(i)) c.stmt(buf)(c.assign(s + "_p", "true"))
+  c.stmt(buf)(c.assign(tmpSym(i), startValue(assignments[i], storage[i].value)))
+  if (hasFlag(i)) c.stmt(buf)(c.assign(tmpSym(i) + "_p", "true"))
+}
+
+// body(buf) under cond, or unconditionally if it always holds
+let under = (buf, cond, body) => cond == null || cond == "true" ? body(buf) : c.if(buf)(cond, body)
+
+// The reducer q's next state, its argument x in the state's type t. cell:
+//   open(buf)   finds the state, emitting into buf what that takes (a table
+//               put), and returns { lv, isNew, mark }: the state as an
+//               lvalue, a C condition true when it holds no value yet (null
+//               if it always holds one), and statements marking it present
+//   opens       whether open emits anything; then it runs only once x is
+//               known to be there, so a missing value creates no entry
+let emitReducer = (q, t, x, buf, cell) => {
+  let present = presentOf(x)
+  let notNaN = (q.op == "sum" || q.op == "product") && t[0] == "f" ? `!isnan(${x.expr})` : null
+  let outer = andConds(present, notNaN)
+
+  // the step on an open cell: { cond, stmts }
+  let step = ({ lv, isNew, mark = [] }) => {
+    let fresh = (a, b) => isNew ? `(${isNew} ? ${a} : ${b})` : b
+    switch (q.op) {
+      case "sum": case "product":
+        return { stmts: [c.assign(lv, fresh(x.expr, `(${lv} ${q.op == "sum" ? "+" : "*"} ${x.expr})`)), ...mark] }
+      case "count":
+        return { stmts: [c.assign(lv, fresh("1", `${lv} + 1`)), ...mark] }
+      case "min": case "max": {
+        let take = `!(${lv} ${q.op == "min" ? "<=" : ">="} ${x.expr})`
+        return { cond: isNew ? `(${isNew}) || ${take}` : take, stmts: [c.assign(lv, x.expr), ...mark] }
+      }
+      case "first": case "any":
+        return { cond: isNew, stmts: [c.assign(lv, x.expr), ...mark] }
+      case "last": case "single":
+        return { stmts: [c.assign(lv, x.expr), ...mark] }
+    }
+    throw new Error("c-new: internal: no reducer " + q.op)
+  }
+  let emitStmts = stmts => buf => stmts.forEach(st => c.stmt(buf)(st))
+
+  if (!cell.opens) {
+    let { cond, stmts } = step(cell.open(buf))
+    return under(buf, andConds(outer, cond), emitStmts(stmts))
+  }
+  under(buf, outer, buf => {
+    let { cond, stmts } = step(cell.open(buf))
+    under(buf, cond, emitStmts(stmts))
+  })
+}
+
+// the reducer q's argument, in the state's type t -- for count and all, only
+// whether it is there matters
+let reducerArg = (q, t, scope) => {
+  let x = emitExpr(q.arg[0], scope)
+  if (q.op == "count" || q.op == "all") return x
+  let y = t == "string" ? asStr(scope, x) : asScalar(scope, x, t)
+  if (!y) throw new Error("c-new: internal: reducer argument does not convert to " + t + " -- " + pretty(q))
+  return y
 }
 
 // update tmp<i> with the reducer's next value
@@ -863,44 +942,245 @@ let emitScalarUpdate = (i, scope) => {
   let f = s + "_p"
   let t = storage[i].value
   let flag = hasFlag(i)
+  let x = reducerArg(q, t, scope)
 
-  // the value, in the state's type -- for count and all, only whether it is
-  // there matters
-  let x = emitExpr(q.arg[0], scope)
-  if (q.op != "count" && q.op != "all") {
-    x = t == "string" ? asStr(scope, x) : asScalar(scope, x, t)
-    if (!x) throw new Error("c-new: internal: reducer argument does not convert to " + t + " -- " + pretty(q))
+  if (q.op == "all") {
+    let present = presentOf(x)
+    if (present != "true") c.stmt(buf)(c.assign(f, andConds(f, present)))
+    return
   }
-  let present = presentOf(x)
+  let isNew = t == "string" ? `${s}.ptr == NULL` : flag ? `!${f}` : null
+  emitReducer(q, t, x, buf, { opens: false, open: () => ({ lv: s, isNew, mark: flag ? [c.assign(f, "true")] : [] }) })
+}
 
-  // stmts under cond (all of them if it always holds)
-  let when = (cond, stmts) => {
-    if (cond == null || cond == "true") return stmts.forEach(st => c.stmt(buf)(st))
-    c.if(buf)(cond, buf => stmts.forEach(st => c.stmt(buf)(st)))
+// --- tables ---
+
+// a key of a plan ("K0: string") -> its type
+let keyType = k => k.slice(k.lastIndexOf(": ") + 2)
+
+const tvTag = {
+  boolean: "RH_TV_BOOL", u8: "RH_TV_U8", u16: "RH_TV_U16", u32: "RH_TV_U32", u64: "RH_TV_U64",
+  i8: "RH_TV_I8", i16: "RH_TV_I16", i32: "RH_TV_I32", i64: "RH_TV_I64",
+  f32: "RH_TV_F32", f64: "RH_TV_F64", string: "RH_TV_STR",
+}
+
+// the C type of a table's values
+let tabValType = t => t == "string" ? "rh_str" : cTypeOf(t)
+
+let ttSym = (i, level) => `tt${i}_${level}`
+
+// the level types of table tmp<i> (into statics, before main) and the table
+// (into main)
+let declareTable = (statics, buf, i) => {
+  let { keys, value: t } = storage[i]
+  for (let l = keys.length - 1; l >= 0; l--) {
+    let last = l == keys.length - 1
+    let strKeys = keyType(keys[l]) == "string"
+    statics.push(`static const rh_ttype ${ttSym(i, l)} = { ${strKeys}, ${last ? tvTag[t] : "RH_TV_TAB"}, ${last ? "NULL" : "&" + ttSym(i, l + 1)} };`)
   }
-  let mark = flag ? [c.assign(f, "true")] : []
+  c.declarePtr(buf)("rh_tab", tmpSym(i), c.call("rh_tab_new", "&" + ttSym(i, 0)))
+}
 
-  switch (q.op) {
-    case "sum": case "product": {
-      let next = `(${s} ${q.op == "sum" ? "+" : "*"} ${x.expr})`
-      let notNaN = t[0] == "f" ? `!isnan(${x.expr})` : null
-      return when(andConds(present, notNaN), [c.assign(s, flag ? `(${f} ? ${next} : ${x.expr})` : next), ...mark])
+// var v as a key of type `type`, as C: an rh_str, or an integer as int64_t
+// (tabKeyOf; the plan checked its type)
+let tabKey = (scope, v, type) => {
+  let k = tabKeyOf(scope, emitVarName(v, scope), type, true)
+  if (!k) throw new Error("c-new: internal: key " + v + " is not a " + type)
+  return k.expr
+}
+
+// the keys of the plan's first vars.length levels, as C
+let tabKeys = (scope, i, vars) => vars.map((v, j) => tabKey(scope, v, keyType(storage[i].keys[j])))
+
+let putFn = (i, level) => keyType(storage[i].keys[level]) == "string" ? "rh_tab_put_s" : "rh_tab_put_i"
+let findFn = (i, level) => keyType(storage[i].keys[level]) == "string" ? "rh_tab_find_s" : "rh_tab_find_i"
+
+// find or insert keys in table tmp<i>, a level each, into the child tables:
+//   bool c<n>; uint32_t q<m> = rh_tab_put_s(tmp<i>, k0, &c<n>);
+//   rh_tab *t<l> = rh_tab_child(tmp<i>, q<m>); uint32_t q<m+1> = ...
+// -> { tab, pos, created }: the last level's table, the position in it, and
+// whether the last key is new
+let tabPut = (buf, ctx, i, keys) => {
+  let tab = tmpSym(i)
+  let created = newName(ctx, "c")
+  c.declareVar(buf)("bool", created)
+  let pos
+  keys.forEach((k, j) => {
+    if (j > 0) {
+      let child = newName(ctx, "t")
+      c.declarePtr(buf)("rh_tab", child, c.call("rh_tab_child", tab, pos))
+      tab = child
     }
-    case "count":
-      return when(present, [c.assign(s, flag ? `(${f} ? ${s} + 1 : 1)` : `${s} + 1`), ...mark])
-    case "min": case "max": {
-      let keep = `${s} ${q.op == "min" ? "<=" : ">="} ${x.expr}`
-      return when(andConds(present, flag ? `!${f} || !(${keep})` : `!(${keep})`), [c.assign(s, x.expr), ...mark])
-    }
-    case "first": case "any":
-      return when(andConds(present, t == "string" ? `${s}.ptr == NULL` : `!${f}`), [c.assign(s, x.expr), ...mark])
-    case "last": case "single":
-      return when(present, [c.assign(s, x.expr), ...mark])
-    case "all":
-      if (present != "true") c.stmt(buf)(c.assign(f, andConds(f, present)))
-      return
+    pos = newName(ctx, "q")
+    c.declareVar(buf)("uint32_t", pos, c.call(putFn(i, j), tab, k, c.addr(created)))
+  })
+  return { tab, pos, created }
+}
+
+// the cell of a table's values at a position, as an lvalue
+let tabCell = (i, tab, pos) => `RH_TAB_VAL(${tab}, ${tabValType(storage[i].value)}, ${pos})`
+
+// init tmp<i>[fre...] where tmp<i> is a table. fre is the statement's path,
+// its length the level written:
+//   0         the root's own init ({}): the table is there already
+//   < levels  a copy elimCopies stored in it: its object is the child table
+//   = levels  the value: a new entry starts at the reducer's start value
+let emitTableInit = (stm, scope) => {
+  let [lhs, q] = stm.arg
+  let i = lhs.op
+  let buf = scope.buf
+  let level = q.fre.length
+  if (level == 0) return
+  let keys = tabKeys(scope, i, q.fre)
+  let { tab, pos, created } = tabPut(buf, scope.ctx, i, keys)
+  if (level < storage[i].keys.length) {
+    c.stmt(buf)(c.call("rh_tab_child", tab, pos))
+    return
   }
-  throw new Error("c-new: internal: no scalar reducer " + q.op)
+  if (q.key != "stateful") throw new Error("c-new: internal: table value is not a reducer -- " + pretty(q))
+  c.if(buf)(created, buf => c.stmt(buf)(c.assign(tabCell(i, tab, pos), startValue(q, storage[i].value))))
+}
+
+// update tmp<i>[fre...] where tmp<i> is a table: the value's reducer, the
+// entry put once the value is there
+let emitTableUpdate = (stm, scope) => {
+  let [lhs, q] = stm.arg
+  let i = lhs.op
+  if (q.key != "stateful" || q.fre.length != storage[i].keys.length)
+    throw new Error("c-new: internal: unexpected table update -- " + pretty(q))
+  let t = storage[i].value
+  let x = reducerArg(q, t, scope)
+  let keys = tabKeys(scope, i, q.fre)
+  // with an init, the entry is there before any update
+  let noInit = !initRequired(q)
+  emitReducer(q, t, x, scope.buf, {
+    opens: true,
+    open: buf => {
+      let { tab, pos, created } = tabPut(buf, scope.ctx, i, keys)
+      return { lv: tabCell(i, tab, pos), isNew: noInit ? created : null }
+    },
+  })
+}
+
+// --- reading tables ---
+//
+// A table read is a `tab` value (cnew/value.js): an rh_tab* and which level
+// of which table it is. Reading tmp<i> gives its level 0; a get on a level
+// with a key (tabGet) finds the key, giving the child level or, at the last
+// level, the value; a loop over a level walks its positions (emitFor).
+// Readers that do not know tables -- printing, boxed ops, a key of a type
+// the level does not have -- see it through asBoxed, as rh_tabv.
+
+let levelKeyType = (i, level) => keyType(storage[i].keys[level])
+let isLastLevel = (i, level) => level == storage[i].keys.length - 1
+
+// key (a value) as a key of a level of type kt: an rh_str, or an integer as
+// int64_t -- a value whose presence is the key's -- or null if it is not
+// one: then the get is boxed, with JS's rules for keys (rh_tab_get). trusted:
+// the plan checked the key's type (a var of the tmp's own fre), so a boxed
+// key -- a var a projection's loop binds -- is unboxed.
+let tabKeyOf = (scope, key, kt, trusted = false) => {
+  let deps = key.deps
+  if (kt == "string") {
+    if (key.repr == REPR.BOXED && trusted)
+      return bind(scope, value.str(c.call("rh_unbox_str", key.expr), { deps, maybeMissing: false }))
+    return typeOfValue(key) == "string" ? asStr(scope, key) : null
+  }
+  if (key.repr == REPR.BOXED && trusted) return value.scalar(`(int64_t)rh_unbox_i64(${key.expr})`, "i64", { deps })
+  let t = typeOfValue(key)
+  if (!isIntegerType(t)) return null
+  let n = asScalar(scope, key, t)
+  return n && value.scalar(`(int64_t)${n.expr}`, "i64", { present: n.present, deps: n.deps })
+}
+
+// the value at position pos of the last level `tab` of table tmp<i>: present
+// where pos >= 0, and read only then, so no use can read past the table
+let tabCellValue = (scope, i, tab, pos, deps) => {
+  let t = storage[i].value
+  let cell = tabCell(i, tab, pos)
+  if (t == "string") return bind(scope, value.str(`(${pos} >= 0 ? ${cell} : rh_no_str)`, { deps }))
+  return bind(scope, value.scalar(`(${pos} >= 0 ? ${cell} : 0)`, t, { present: `${pos} >= 0`, deps }))
+}
+
+// the CSE entry of src[key] on a table: by the table and the key, whose C
+// texts are leaves. A loop over the table makes one for its own key.
+let tabGetKey = (src, k) => `tabget|${src.expr}|${k.expr}`
+
+// src[key] on a tab value src, or null if the key does not convert:
+//   int32_t q<m> = <src present && key present> ? rh_tab_find_s(src, k) : -1;
+//   then the child, (q<m> >= 0 ? RH_TAB_VAL(src, rh_tab *, q<m>) : NULL),
+//   a tab value one level down, or at the last level the value
+// The same get again in this block, or one around it, is the same value.
+let tabGet = (scope, src, key, trusted = false) => {
+  let { tmp: i, level } = src.tab
+  let k = tabKeyOf(scope, key, levelKeyType(i, level), trusted)
+  if (!k) return null
+  let ck = tabGetKey(src, k)
+  let hit = cseOn() && lookup(scope.cse, ck)
+  if (hit) return hit
+  let find = c.call(findFn(i, level), src.expr, k.expr)
+  let cond = andConds(src.maybeMissing ? src.expr : null, presentOf(k))
+  let pos = newName(scope.ctx, "q")
+  c.declareVar(scope.buf)("int32_t", pos, cond ? `(${cond}) ? ${find} : -1` : find)
+  let deps = unionDeps([src, k])
+  let y = isLastLevel(i, level)
+    ? tabCellValue(scope, i, src.expr, pos, deps)
+    : bind(scope, value.tab(`(${pos} >= 0 ? RH_TAB_VAL(${src.expr}, rh_tab *, ${pos}) : NULL)`,
+      { tmp: i, level: level + 1 }, { deps }))
+  if (cseOn()) scope.cse.entries.set(ck, y)
+  return y
+}
+
+// read table tmp<i>: level 0 -- a result table (no free vars of its own) is
+// read whole -- then a get per free var
+let tableValue = (i, scope) => {
+  let s = tmpSym(i)
+  let x = value.tab(s, { tmp: i, level: 0 }, { deps: new Set([s, HEAP]), maybeMissing: false })
+  for (let v of assignments[i].fre) {
+    x = tabGet(scope, x, emitVarName(v, scope), true)
+    if (!x) throw new Error("c-new: internal: key " + v + " of tmp" + i + " does not convert")
+  }
+  return x
+}
+
+// for v <- src, src a level of a table, when v's type is the level's key
+// type (a string, or an integer for integer keys): a loop over positions,
+//   for (uint32_t q<n> = 0; q<n> < src->count; q++) {
+//     rh_str v = src->keys.s[q<n>];        (T v = (T)src->keys.i[q<n>])
+//     T gen<i> = RH_TAB_VAL(src, T, q<n>); (rh_tab *gen<i>, at an inner level)
+//     body }
+// Every entry has its value, so gen<i> is there. src[v] in the body is gen<i>.
+// Returns false, emitting nothing, if v's type does not fit.
+let emitTabLoop = (stm, scope, srcV, body, genDeps, keyDeps) => {
+  let [v1, i] = stm.arg
+  let { tmp: ti, level } = srcV.tab
+  let kt = levelKeyType(ti, level)
+  let vt = typeof i == "number" ? unboxedTypeOf(filters[i].arg[1]) : null
+  if (!(kt == "string" ? vt == "string" : isIntegerType(vt))) return false
+  let t = srcV.expr
+  let v = cVar(v1)
+  let gen = genSym(i)
+  let q = newName(scope.ctx, "q")
+  let last = isLastLevel(ti, level)
+  let valT = last ? tabValType(storage[ti].value) : "rh_tab *"
+
+  body.vars[v1] = vt == "string" ? value.str(v, { ...keyDeps, maybeMissing: false }) : value.scalar(v, vt, keyDeps)
+  body.gens[i] = !last ? value.tab(gen, { tmp: ti, level: level + 1 }, { ...genDeps, maybeMissing: false })
+    : storage[ti].value == "string" ? value.str(gen, { ...genDeps, maybeMissing: false })
+    : value.scalar(gen, storage[ti].value, genDeps)
+  let k = tabKeyOf(body, body.vars[v1], kt) // a leaf: emits nothing
+  if (cseOn()) body.cse.entries.set(tabGetKey(srcV, k), { ...body.gens[i], deps: unionDeps([body.gens[i], srcV, body.vars[v1]]) })
+
+  let buf = scope.buf
+  c.block(buf)(buf => {
+    buf.push(`for (uint32_t ${q} = 0; ${srcV.maybeMissing ? t + " && " : ""}${q} < ${t}->count; ${q}++) {`)
+    let keyT = vt == "string" ? "rh_str" : cTypeOf(vt)
+    c.declareVar(buf)(keyT, v, kt == "string" ? `${t}->keys.s[${q}]` : `(${keyT})${t}->keys.i[${q}]`)
+    c.declareVar(buf)(valT, gen, `RH_TAB_VAL(${t}, ${valT}, ${q})`)
+    emitStmList(stm.body, body)
+    buf.push("}")
+  })
+  return true
 }
 
 
@@ -959,6 +1239,8 @@ let emitFor = (stm, scope) => {
   // the key's type, from the var's
   let keyType = typeof i == "number" && srcV.repr == REPR.JSON ? unboxedTypeOf(filters[i].arg[1]) : null
 
+  if (srcV.repr == REPR.TAB && emitTabLoop(stm, scope, srcV, body, genDeps, keyDeps)) return
+
   if (keyType == "string" || isIntegerType(keyType)) {
     body.vars[v1] = keyType == "string" ? value.str(v, { ...keyDeps, maybeMissing: false }) : value.scalar(v, keyType, keyDeps)
     body.gens[i] = value.json(gen, { ...genDeps, maybeMissing: false })
@@ -1013,7 +1295,7 @@ let emitIf = (stm, scope) => {
 
   let src = emitExpr(g1, scope)
   let key = typedKey(scope, emitVarName(v1, scope))
-  let gen = bind(scope, getValue(src, key))
+  let gen = (src.repr == REPR.TAB && tabGet(scope, src, key)) || bind(scope, getValue(src, key))
   let body = childScope(scope)
   body.gens[i] = known(gen)
   ifPresent(buf, presentOf(gen), buf => emitStmList(stm.body, body))
@@ -1050,6 +1332,8 @@ let emitInitStm = (stm, scope) => {
   c.comment(buf)(`init ${slotText(stm)} = ${pretty(q)}`)
   if (isScalarTmp(lhs.op)) {
     emitScalarInit(lhs.op, buf)
+  } else if (isTableTmp(lhs.op)) {
+    emitTableInit(stm, scope)
   } else if (q.fre.length == 0) {
     let tmp = tmpSym(lhs.op)
     c.if(buf)(c.call("rh_is_nullish", tmp), buf => {
@@ -1077,7 +1361,9 @@ let emitUpdateStm = (stm, scope) => {
   let [lhs, q] = stm.arg
   let buf = scope.buf
   c.comment(buf)(`update ${slotText(stm)} = ${pretty(q)}`)
-  if (q.key == "update") {
+  if (isTableTmp(lhs.op)) {
+    emitTableUpdate(stm, scope)
+  } else if (q.key == "update") {
     let v = bind(scope, asBoxed(emitExpr(q.arg[2], scope)))
     ifPresent(buf, presentOf(v), buf => {
       let slot = newName(scope.ctx, "p")
@@ -1240,6 +1526,7 @@ let emitCodeLowLevelC = (loops, ir) => {
   // one slot per assignment: a scalar tmp's local(s), or an rh_val that
   // rh_slot vivifies maps below
   let tmps = []
+  let statics = [] // the level types of tables
   // each document as its root, and as that boxed (see documentRoot)
   let declareRoot = (sym, root) => {
     c.declarePtr(tmps)("yyjson_val", sym + "_j", root)
@@ -1253,12 +1540,14 @@ let emitCodeLowLevelC = (loops, ir) => {
   assignments.forEach((q, i) => {
     if (q.dest) return
     if (isScalarTmp(i)) declareScalarTmp(tmps, i)
+    else if (isTableTmp(i)) declareTable(statics, tmps, i)
     else c.declareVar(tmps)("rh_val", tmpSym(i), "rh_undef")
   })
 
   let buf = []
   buf.push(`#include "rhyme_rt.h"`)
   buf.push(``)
+  if (statics.length) buf.push(...statics, ``)
   buf.push(usesInput ? `int main(int argc, char **argv) {` : `int main(void) {`)
   buf.push(...indent([...tmps, ...body]))
   buf.push(`}`)

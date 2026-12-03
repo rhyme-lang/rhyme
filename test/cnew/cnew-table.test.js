@@ -211,3 +211,115 @@ test("tables grow, and positions stay valid as they do", async () => {
   `, decls)
   expect(out).toEqual(["100000 20000 0 -1"])
 })
+
+
+// ----- generated code -----
+//
+// Queries compiled with a schema (tables are on by default), run as C,
+// and compared with the js backend; each also checks that the tmps it is
+// about were emitted as tables.
+
+const { rh } = require("../../src/parser")
+const { compile } = require("../../src/simple-eval")
+const { typing } = require("../../src/typing")
+
+let schema = typing.parseType`{data: {*u32: {key: string, cat: u32, value: u32, f: f64, name: string, opt?: u32}}}`
+
+let input = {
+  data: [
+    { key: "a", cat: 1, value: 10, f: 0.5, name: "x" },
+    { key: "b", cat: 2, value: 7, f: -2, name: "y", opt: 3 },
+    { key: "a", cat: 2, value: 3, f: 3, name: "z", opt: 0 },
+    { key: "a", cat: 1, value: 1, f: -7.5, name: "w" },
+  ],
+}
+
+let parseOut = s => (s = s.trim()) == "undefined" ? undefined : JSON.parse(s)
+
+// q agrees with js on inp, and its C contains each of `has`
+let check = async (q, has = [], inp = input) => {
+  let js = compile(rh([q]), { schema })
+  let f = await compile(rh([q]), { schema, backend: "c-new", outDir })
+  let want = js(inp)
+  expect(parseOut(await f(inp))).toEqual(want === undefined ? undefined : JSON.parse(JSON.stringify(want)))
+  for (let t of has) expect(f.explain.code).toContain(t)
+  return f.explain.code
+}
+
+describe("generated code", () => {
+  jest.setTimeout(60000)
+
+  test("a group-by fills its result table, which is printed as it is", async () => {
+    let code = await check("{ data.*A.key: sum(data.*A.value) }",
+      ["static const rh_ttype tt1_0 = { true, RH_TV_U64, NULL };", "rh_tab *tmp1 = rh_tab_new(&tt1_0);",
+        "rh_tab_put_s(tmp1, ", "rh_tabv(tmp1)"])
+    expect(code).not.toContain("rh_slot")
+    // empty input: the empty table, {}
+    await check("{ data.*A.key: sum(data.*A.value) }", [], { data: [] })
+  })
+
+  test("a nested group-by: a copy's init makes the child table", async () => {
+    let code = await check("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }",
+      ["{ false, RH_TV_U64, NULL }", "{ true, RH_TV_TAB, &tt2_1 }", "rh_tab_put_i(", "rh_tab_child("])
+    expect(code).not.toContain("rh_slot")
+    await check("{ data.*A.cat: { data.*A.key: sum(data.*A.value) } }", ["rh_tab_put_s(t"])
+  })
+
+  test("own tables are read a key at a time", async () => {
+    await check("{ data.*A.key: sum(data.*A.value) / count(data.*A.value) }", ["rh_tab_find_s(tmp0, ", "rh_tab_find_s(tmp1, "])
+    await check("{ data.*A.key: { data.*A.cat: sum(data.*A.value) / count(data.*A.value) } }", ["RH_TAB_VAL(tmp0, rh_tab *, "])
+    // a record per key: the sum is an own table under the boxed record
+    await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["rh_tab_find_s(tmp0, "])
+  })
+
+  test("reducers in a table: an entry exists once a value is there", async () => {
+    for (let q of [
+      "{ data.*A.cat: min(data.*A.value) }",
+      "{ data.*A.cat: max(data.*A.f) }",
+      "{ data.*A.key: sum(data.*A.f) }",
+      "{ data.*A.key: product(data.*A.value) }",
+      "{ data.*A.key: any(data.*A.value > 5) }",
+      // optional values: missing ones are skipped
+      "{ data.*A.key: sum(data.*A.opt) }",
+      "{ data.*A.key: count(data.*A.opt) }",
+      "{ data.*A.key: max(data.*A.opt) }",
+    ]) await check(q, ["rh_tab_put_"])
+    // no init: first / last keep their own tables (a copy of one is refused)
+    await check("{ data.*A.key: first(data.*A.name) }", ["RH_TV_STR"])
+    await check("{ data.*A.key: last(data.*A.name) }", ["RH_TV_STR"])
+    await check("{ data.*A.key: first(data.*A.opt) + 1 }", ["rh_tab_find_s(tmp0, "])
+  })
+
+  test("a get on a result table finds the key, typed", async () => {
+    let group = "{ data.*A.key: sum(data.*A.value) }"
+    let code = await check(`${group}.a`, ["rh_tab_find_s(tmp1, "])
+    expect(code).not.toContain("rh_get(")
+    await check(`${group}.zz`) // missing: undefined
+    // integer keys, and nested levels
+    await check("{ data.*A.cat: sum(data.*A.value) }.(2)", ["rh_tab_find_i(tmp1, "])
+    await check("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }.a.(1)", ["RH_TAB_VAL(tmp2, rh_tab *, "])
+    await check("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }.b.(1)")
+    await check("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }.zz.(1)")
+    // a key per row, from another generator
+    await check("sum(data.*A.value / { data.*B.key: sum(data.*B.value) }.(data.*A.key))", ["rh_tab_find_s(tmp1, "])
+  })
+
+  test("a key the level does not hold is looked up boxed, with JS's rules for keys", async () => {
+    // "2" names the property 2
+    let code = await check(`{ data.*A.cat: sum(data.*A.value) }."2"`, ["rh_get(rh_tabv(tmp1)"])
+    expect(code).not.toContain("rh_tab_find_i")
+  })
+
+  test("a loop over a result table walks its positions", async () => {
+    let code = await check("sum({ data.*A.key: sum(data.*A.value) }.*K)")
+    expect(code).toMatch(/for \(uint32_t (q\d+) = 0; \1 < tmp1->count; \1\+\+\)/)
+    expect(code).not.toContain("rh_iter_begin")
+    // nested, keys bound typed: an integer key is a number
+    await check("max({ data.*A.key: { data.*A.cat: count(data.*A.value) } }.*K.*C)", ["rh_str xK = tmp2->keys.s["])
+    await check("{ *K: { *C: { data.*A.key: { data.*A.cat: count(data.*A.value) } }.*K.*C } }")
+    await check("{ *C: { data.*A.cat: sum(data.*A.value) }.*C * 2 }", ["uint32_t xC = (uint32_t)tmp1->keys.i["])
+    // the value at the loop's key is the loop's value: no lookup
+    let self = await check("{ *K: { data.*A.key: sum(data.*A.value) }.*K + 1 }")
+    expect(self).not.toContain("rh_tab_find_s(tmp1")
+  })
+})

@@ -52,7 +52,14 @@
 //   json     expr is a yyjson_val* borrowed from an input document. Missing
 //            is NULL.
 //
-// The boxed, str and json representations keep missing in-band; a scalar
+//   tab      expr is an rh_tab* (runtime/rhyme_rt.h, typed tables): a level
+//            of a result table, `tab` = { tmp, level } -- which table, and
+//            how many keys lead to this level -- for the key and value types
+//            (the tmp's storage plan, cnew/storage.js). Missing is NULL (a
+//            child table a get did not find). Boxed code sees it through
+//            rh_tabv.
+//
+// The boxed, str, json and tab representations keep missing in-band; a scalar
 // keeps it in a C condition. guard / presentOf answer for all of them, and
 // skip the test for a value that is not maybeMissing.
 //
@@ -72,6 +79,7 @@ const REPR = {
   SCALAR: "scalar",
   STR: "str",
   JSON: "json",
+  TAB: "tab",
 }
 
 let value = {}
@@ -93,6 +101,9 @@ value.str = (expr, opts) => ({ repr: REPR.STR, expr, ...common(opts) })
 
 value.json = (expr, opts) => ({ repr: REPR.JSON, expr, ...common(opts) })
 
+// tab: { tmp, level }
+value.tab = (expr, tab, opts) => ({ repr: REPR.TAB, expr, tab, ...common(opts) })
+
 // the deps of a value computed from the values xs
 let unionDeps = xs => {
   let s = new Set()
@@ -113,6 +124,7 @@ let cDeclType = x => {
     case REPR.SCALAR: return cTypeOf(x.type)
     case REPR.STR: return "rh_str"
     case REPR.JSON: return "yyjson_val *"
+    case REPR.TAB: return "rh_tab *"
     default: return unknownRepr(x)
   }
 }
@@ -125,7 +137,7 @@ let guard = x => {
     case REPR.BOXED: return `rh_is_undef(${x.expr})`
     case REPR.SCALAR: return `!(${x.present})`
     case REPR.STR: return `(${x.expr}).ptr == NULL` // . binds tighter than a cast
-    case REPR.JSON: return `${x.expr} == NULL`
+    case REPR.JSON: case REPR.TAB: return `${x.expr} == NULL`
     default: return unknownRepr(x)
   }
 }
@@ -137,7 +149,7 @@ let presentOf = x => {
     case REPR.BOXED: return `!rh_is_undef(${x.expr})`
     case REPR.SCALAR: return x.present
     case REPR.STR: return `(${x.expr}).ptr != NULL`
-    case REPR.JSON: return `${x.expr} != NULL`
+    case REPR.JSON: case REPR.TAB: return `${x.expr} != NULL`
     default: return unknownRepr(x)
   }
 }
@@ -185,6 +197,7 @@ let asBoxed = x => {
       break
     case REPR.STR: text = `rh_box_str(${x.expr})`; break
     case REPR.JSON: text = `rh_jsonv(${x.expr})`; break
+    case REPR.TAB: text = `rh_tabv(${x.expr})`; break // NULL is rh_undef
     default: return unknownRepr(x)
   }
   return value.boxed(text, opts)
