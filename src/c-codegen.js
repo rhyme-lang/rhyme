@@ -1196,7 +1196,7 @@ let emitForTemp = (stm, scope) => {
 let emitReturn = (stm, scope) => {
   let buf = scope.buf
   c.stmt(buf)(c.call("rh_print_val", emitBoxed(stm.arg[0], scope).expr))
-  c.stmt(buf)(c.call("putchar", "'\\n'"))
+  // c.stmt(buf)(c.call("putchar", "'\\n'"))
   c.return(buf)("0")
 }
 
