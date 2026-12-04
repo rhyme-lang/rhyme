@@ -145,7 +145,7 @@ let parseCOutput = out => {
 exports.compileC2CrossCheckC = (query, opts = {}) => {
   query = ast.unwrap(query)
   let c2 = simpleEval.compile(query, opts)
-  let c2_c = simpleEval.compile(query, { ...opts, backend: "c-new", outDir: "out" })
+  let c2_c = simpleEval.compile(query, { ...opts, backend: "c-new", optLoopgen: false, outDir: "out" })
   let c2_c_opt = simpleEval.compile(query, { ...opts, backend: "c-new", optLoopgen: true, outDir: "out" })
   // a failed compile is reported when the wrapper awaits it, not as an
   // unhandled rejection in between

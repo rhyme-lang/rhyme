@@ -59,7 +59,7 @@ let defaultSettings = {
 
   // js codegen -- simple-codegen.js, simple-loopgen.js, opt-loopgen.js
   loopGen: true,
-  optLoopgen: false, // schedule with opt-loopgen instead of emitLoops
+  optLoopgen: false, // schedule with opt-loopgen instead of emitLoops (c-new: true, see reset)
   elimProjections: true,
 
   // the c backend defaults its own settings at the point of use,
@@ -92,6 +92,13 @@ let reset = (userSettings) => {
   // c-new would silently run JS
   if (settings.backend == "c-new" && settings.newCodegen)
     throw new Error("backend 'c-new' does not support newCodegen")
+
+  // c-new schedules with opt-loopgen by default, as the original C backend
+  // does (new-codegen.js): it fuses the passes emitLoops runs one per
+  // assignment, and C pays for each pass. Only a default: an explicit
+  // setting wins.
+  if (userSettings?.optLoopgen === undefined && settings.backend == "c-new")
+    settings.optLoopgen = true
 
   prefixes = []
   path = []

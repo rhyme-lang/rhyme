@@ -5,10 +5,11 @@
 // runs it. Compiler driving -- yyjson caching, include paths -- is shared with
 // the other C backends through cgen/build.js.
 //
-// Input: the statement list produced by simple-loopgen (emitLoops) or
-// opt-loopgen (scheduleC2) -- the same list emitStmListLowLevel in
-// simple-codegen.js turns into JavaScript. This file is its C counterpart and
-// follows it statement by statement; the JS emitter is the reference.
+// Input: the statement list produced by opt-loopgen (scheduleC2, the default
+// for c-new) or simple-loopgen (emitLoops, optLoopgen: false) -- the same
+// list emitStmListLowLevel in simple-codegen.js turns into JavaScript. This
+// file is its C counterpart and follows it statement by statement; the JS
+// emitter is the reference.
 //
 // Values are typed where the type checker gives them a concrete type, and
 // boxed otherwise (see "typed values" below, and cnew/value.js): a number
