@@ -1388,16 +1388,23 @@ let emitIf = (stm, scope) => {
 // fre: every key is a bound var, never undefined, and every level above the
 // slot is a map rh_slot itself created -- so they use the pointer unchecked,
 // as rt.init / rt.update do.
+//
+// An aggregate stored at a record field (q.dest.field, optimizer.elimCopies)
+// is at the slot then the field name, a constant key, as in rt.init /
+// rt.update. (Such an aggregate is a reducer: extra is empty.)
 let emitSlot = (stm, scope, extra = []) => {
   let [lhs, q] = stm.arg
-  let keys = [...q.fre.map(v => emitVarName(v, scope)), ...extra.map(k => emitExpr(k, scope))]
+  let field = q.dest?.field !== undefined ? [{ key: "const", op: q.dest.field }] : []
+  let keys = [...q.fre.map(v => emitVarName(v, scope)), ...[...field, ...extra].map(k => emitExpr(k, scope))]
     .map(x => asBoxed(x).expr)
   return c.call("rh_slot", c.addr(tmpSym(lhs.op)), cKeys(keys))
 }
 
 // the slot a statement writes, for its comment: tmp<i>[fre...] -- the path
-// of its dest when an aggregate is stored in another tmp (q.dest)
-let slotText = stm => `tmp${stm.arg[0].op}[${stm.arg[1].fre}]`
+// of its dest when an aggregate is stored in another tmp (q.dest), and the
+// record field
+let slotText = stm => `tmp${stm.arg[0].op}[${stm.arg[1].fre}]` +
+  (stm.arg[1].dest?.field !== undefined ? "." + stm.arg[1].dest.field : "")
 
 // tmp<i>[fre...] ??= init  (rt.init):
 //   rh_val *p<n> = rh_slot(&tmp<i>, keys, n); if (rh_is_nullish(*p<n>)) *p<n> = <init>;

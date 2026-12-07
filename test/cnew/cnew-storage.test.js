@@ -108,6 +108,14 @@ test("results that are not tables, and why", () => {
   expect(why("{ data.*A.f: sum(data.*A.value) }")).toBe("result table: tmp0: key K0: f64")
   // a record under each key: object construction, for now
   expect(why("{ data.*A.key: { total: sum(data.*A.value) } }")).toBe("result table: tmp1: object construction")
+  // a record folded into its fields (settings.record): boxed until tables
+  // have a column per field
+  let rec = plan("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }", { elimCopies: true, record: true })
+  expect(rec).toEqual([
+    { storage: "boxed", reason: "stored in tmp2" },
+    { storage: "boxed", reason: "stored in tmp2" },
+    { storage: "boxed", reason: "result table: a record of aggregates stored in it" },
+  ])
   // what is stored in a result that is not a table stays boxed
   expect(planResult("{ data.*A.key: array(data.*A.value) }")[0]).toEqual({ storage: "boxed", reason: "stored in tmp1" })
 })

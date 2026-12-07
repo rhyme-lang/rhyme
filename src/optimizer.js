@@ -574,6 +574,23 @@ optimizer.loopsConsolidate = (q, vars) => {
 //   6. no var involved has a maybe filter (outer joins, data.*A?)
 //   7. no aliasing: C's value is A's only read, nothing extends A, and
 //      nothing extends C in place or more than one level deep
+//
+// Records: a copy whose value is a record of aggregates,
+// C = {}{ K...: record(k1, A1[...], k2, A2[...], ...) } (settings.record),
+// stores each field's aggregate at its field: Ai.dest = { tmp, path, field }.
+// That needs 1, 2, and for every Ai 4-7 as above (the record is Ai's only
+// read), and
+//
+//   8. the record is not a maybe record ({...}?), its keys are distinct
+//      string constants, and each value is a ref to a reducer -- an Ai that
+//      is an object, or holds aggregates stored in it, would need a path
+//      mixing vars and fields
+//
+// so that every field is defined at every key: the record C would build has
+// all of them, as the fields stored in place do. The loopgens write a field
+// as any dest; the backends write it at the slot's path then the field name.
+// The fields' order in the record is the order they are first written in,
+// which may differ from the record's (emitLoops writes them in reverse).
 
 const { initRequired, updateKeys } = require("./simple-codegen")
 
@@ -589,9 +606,49 @@ let countRefs = (q, i) => {
 
 let sameSet = (a, b) => a.length == b.length && a.every(x => b.includes(x))
 
+// Why aggregate a cannot be stored at slot S (the var names of C's free vars
+// and keys), or undefined if it can: conditions 4-7 for a.
+let storeRefusal = (ir, a, S) => {
+    let { assignments, filters, vars, q } = ir
+    let A = assignments[a]
+    if (!sameSet(A.fre, S)) return `keys differ: tmp${a}[${A.fre}] stored at [${S}]`
+    let defined = A.key == "update" ? !(A.arg[0].key == "const" && A.arg[0].op === undefined)
+        : initRequired(A) && A.op != "all"
+    if (!defined) return `tmp${a} = ${A.op ?? A.key}${A.mode == "maybe" ? "?" : ""} may be undefined`
+    let involved = [...S, ...A.bnd]
+    involved = [...new Set([...involved, ...involved.flatMap(v => vars[v]?.vars ?? [])])]
+    let maybe = filters.find(f => f.mode == "maybe" && involved.includes(f.arg[1].op))
+    if (maybe) return "maybe generator for " + maybe.arg[1].op
+    let reads = countRefs(q, a) + filters.reduce((n, f) => n + countRefs(f, a), 0) +
+        assignments.reduce((n, x) => n + countRefs(x, a), 0)
+    if (reads != 1) return `tmp${a} has ${reads} reads`
+    if (assignments.some(X => X.key == "update" && X.arg[0].key == "ref" && X.arg[0].op == a))
+        return `tmp${a} is extended`
+}
+
+// Why the record value of copy c cannot be folded into fields (8, then 4-7
+// for each field), or undefined if it can.
+let recordRefusal = (ir, rec, S) => {
+    let { assignments } = ir
+    if (rec.mode == "maybe") return "maybe record"
+    let names = []
+    for (let j = 0; j < rec.arg.length; j += 2) {
+        let k = rec.arg[j], v = rec.arg[j + 1]
+        if (k.key != "const" || typeof k.op != "string") return "field key " + JSON.stringify(k.op)
+        if (names.includes(k.op)) return "duplicate field " + k.op
+        names.push(k.op)
+        if (v.key != "ref") return `field ${k.op} is not a ref`
+        let a = v.op, A = assignments[a]
+        if (A.key != "stateful") return `field ${k.op}: tmp${a} is not a reducer`
+        if (assignments.some(X => X.dest?.tmp == a)) return `field ${k.op}: tmp${a} holds stored aggregates`
+        let why = storeRefusal(ir, a, S)
+        if (why) return `field ${k.op}: ${why}`
+    }
+}
+
 // Why the copy at index c cannot be eliminated, or undefined if it can.
 let copyRefusal = (ir, c) => {
-    let { assignments, filters, vars, q } = ir
+    let { assignments } = ir
     let C = assignments[c]
     let [base, , value] = C.arg
     if (C.mode == "inplace") return "inplace update"
@@ -602,56 +659,51 @@ let copyRefusal = (ir, c) => {
         if (k.key != "var") return "constant key"
         if (isDeepVar(k.op)) return "deep var key " + k.op
     }
-    if (value.key != "ref") return "value is not a ref"
-    let a = value.op
-    let A = assignments[a]
-    if (!sameSet(A.fre, [...C.fre, ...keys.map(k => k.op)]))
-        return `keys differ: tmp${a}[${A.fre}] stored at [${[...C.fre, ...keys.map(k => k.op)]}]`
-    let defined = A.key == "update" ? !(A.arg[0].key == "const" && A.arg[0].op === undefined)
-        : initRequired(A) && A.op != "all"
-    if (!defined) return `tmp${a} = ${A.op ?? A.key}${A.mode == "maybe" ? "?" : ""} may be undefined`
-    let involved = [...C.fre, ...keys.map(k => k.op), ...A.bnd]
-    involved = [...new Set([...involved, ...involved.flatMap(v => vars[v]?.vars ?? [])])]
-    let maybe = filters.find(f => f.mode == "maybe" && involved.includes(f.arg[1].op))
-    if (maybe) return "maybe generator for " + maybe.arg[1].op
-    let reads = countRefs(q, a) + filters.reduce((n, f) => n + countRefs(f, a), 0) +
-        assignments.reduce((n, x) => n + countRefs(x, a), 0)
-    if (reads != 1) return `tmp${a} has ${reads} reads`
-    for (let X of assignments) {
-        if (X.key != "update" || X.arg[0].key != "ref") continue
-        if (X.arg[0].op == a) return `tmp${a} is extended`
-        if (X.arg[0].op == c && (X.mode == "inplace" || updateKeys(X).length > 1))
+    for (let X of assignments)
+        if (X.key == "update" && X.arg[0].key == "ref" && X.arg[0].op == c && (X.mode == "inplace" || updateKeys(X).length > 1))
             return `tmp${c} is extended in place or below one level`
-    }
+    let S = [...C.fre, ...keys.map(k => k.op)]
+    if (value.key == "record") return recordRefusal(ir, value, S)
+    if (value.key != "ref") return "value is not a ref"
+    return storeRefusal(ir, value.op, S)
 }
 
 // The pass. ir: { assignments, filters, vars, q }. Sets
 // A.dest = { tmp, path } (path: the var names of the slot, outermost
-// first) on each eliminated copy's aggregate and C.elimUpdate = true on the
-// copy (its update is dropped, its init kept), and returns a report: the
-// dests, the copies whose update is eliminated, and each refused candidate
-// with its reason.
+// first; for a record field also field and shape, see records above) on
+// each eliminated copy's aggregate and C.elimUpdate = true on the copy (its
+// update is dropped, its init kept), and returns a report: the dests, the
+// copies whose update is eliminated, and each refused candidate with its
+// reason.
 optimizer.elimCopies = (ir) => {
     let { assignments } = ir
     let report = { dests: [], refused: [] }
     assignments.forEach((C, c) => {
-        if (C.key != "update" || C.arg[2].key != "ref") return
+        if (C.key != "update" || (C.arg[2].key != "ref" && C.arg[2].key != "record")) return
         let refusalReason = copyRefusal(ir, c)
         if (refusalReason) {
             report.refused.push({ tmp: c, reason: refusalReason })
             return
         }
+        let path = [...C.fre, ...updateKeys(C).map(k => k.op)]
+        C.elimUpdate = true
+        if (C.arg[2].key == "record") {
+            let rec = C.arg[2]
+            for (let j = 0; j < rec.arg.length; j += 2)
+                assignments[rec.arg[j + 1].op].dest = { tmp: c, path, field: rec.arg[j].op }
+            return
+        }
         let a = C.arg[2].op
         let A = assignments[a]
-        A.dest = { tmp: c, path: [...C.fre, ...updateKeys(C).map(k => k.op)] }
-        C.elimUpdate = true
+        A.dest = { tmp: c, path }
         // what A held stored is now below C's slot: re-root it
         for (let X of assignments)
             if (X.dest && X.dest.tmp == a && X !== A)
-                X.dest = { tmp: c, path: [...A.dest.path, ...X.dest.path.slice(A.fre.length)] }
+                X.dest = { ...X.dest, tmp: c, path: [...A.dest.path, ...X.dest.path.slice(A.fre.length)] }
     })
     assignments.forEach((X, i) => {
-        if (X.dest) report.dests.push({ tmp: i, at: `tmp${X.dest.tmp}[${X.dest.path.join("][")}]` })
+        if (X.dest) report.dests.push({ tmp: i, at: `tmp${X.dest.tmp}[${X.dest.path.join("][")}]` +
+            (X.dest.field !== undefined ? "." + X.dest.field : "") })
     })
     report.elimUpdate = assignments.flatMap((X, i) => X.elimUpdate ? [i] : [])
     return report

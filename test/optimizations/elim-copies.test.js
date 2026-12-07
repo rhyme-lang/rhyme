@@ -94,3 +94,59 @@ test("on by default, and can be switched off", () => {
   expect(off.explain.elimCopies).toBeUndefined()
   expect(off.explain.ir.assignments.some(a => a.dest || a.elimUpdate)).toBe(false)
 })
+
+// ----- records (settings.record): each field's aggregate stored at its field -----
+
+let rows = [{ key: "a", cat: 1, value: 1 }, { key: "b", cat: 2, value: 2 }, { key: "a", cat: 2, value: 3 }]
+
+test("a record of aggregates is folded into its fields", () => {
+  // tmp0[K0] = sum; tmp1[K0] = count; tmp2[] = {}{ K0: record(total, tmp0[K0], n, tmp1[K0]) }
+  let r = analyse("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }", { record: true })
+  expect(r.dests).toEqual({ 0: "tmp2[K0].total", 1: "tmp2[K0].n" })
+  expect(r.elimUpdate).toEqual([2])
+  // nested: the fields re-root onto the outermost result
+  r = analyse("{ data.*A.key: { data.*A.cat: { total: sum(data.*A.value), n: count(data.*A.value) } } }", { record: true })
+  expect(r.dests).toEqual({ 0: "tmp3[K1][K0].total", 1: "tmp3[K1][K0].n", 2: "tmp3[K1]" })
+})
+
+test("a record folds only if every field does", () => {
+  let why = q => Object.values(analyse(q, { record: true }).refused)
+  // a field that may be undefined at a key (strict rule: by its reducer)
+  expect(why("{ data.*A.key: { key: data.*A.key, total: sum(data.*A.value) } }"))
+    .toEqual(["field key: tmp0 = single may be undefined"])
+  // a computed field reads its inputs, so they have two reads
+  expect(why("{ data.*A.key: { total: sum(data.*A.value), avg: sum(data.*A.value) / count(data.*A.value) } }"))
+    .toEqual(["field total: tmp0 has 2 reads"])
+  // a broadcast
+  expect(why("{ data.*A.key: { total: sum(data.*A.value), other: sum(other.*B.value) } }"))
+    .toEqual(["field other: keys differ: tmp1[] stored at [K0]"])
+  // an object field: a group-by inside the record
+  expect(why("{ data.*A.key: { total: sum(data.*A.value), items: { data.*A.cat: sum(data.*A.value) } } }"))
+    .toEqual(["field items: tmp2 is not a reducer"])
+  expect(why("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) }? }")).toEqual(["maybe record"])
+})
+
+test("folded records give the same results", () => {
+  let qs = [
+    "{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }",
+    "{ data.*A.key: { n: count(data.*A.value), total: sum(data.*A.value), hi: max(data.*A.value), all: array(data.*A.value) } }",
+    "{ data.*A.key: { data.*A.cat: { total: sum(data.*A.value), n: count(data.*A.value) } } }",
+  ]
+  for (let q of qs)
+    for (let optLoopgen of [false, true]) {
+      let off = compile(rh([q]), { record: true, optLoopgen, elimCopies: false })
+      let on = compile(rh([q]), { record: true, optLoopgen, elimCopies: true })
+      expect(on.explain.elimCopies.dests.length).toBeGreaterThan(0)
+      // the same fields and values; their order in a record is the order
+      // the loops first write them in
+      expect(on({ data: rows })).toEqual(off({ data: rows }))
+      expect(on({ data: [] })).toEqual({})
+    }
+})
+
+test("a folded field is written at the slot, then the field name", () => {
+  let code = compile(rh`{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }`, { record: true }).explain.code
+  expect(code).toContain(`rt.update(tmp,2,K0,"total")(rt.stateful.sum(`)
+  expect(code).toContain(`rt.update(tmp,2,K0,"n")(rt.stateful.count(`)
+  expect(code).not.toContain("rt.record(")
+})

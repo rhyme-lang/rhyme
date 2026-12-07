@@ -126,6 +126,7 @@ let resultTableRefusal = (assignments, filters, r, members) => {
   // the copies nesting the leaf are updates elimCopies eliminated; anything
   // else stored in r is a leaf
   let leaves = members.filter(i => !assignments[i].elimUpdate)
+  if (leaves.some(i => assignments[i].dest.field !== undefined)) return "a record of aggregates stored in it"
   if (leaves.length != 1) return `${leaves.length} aggregates stored in it`
   let leaf = assignments[leaves[0]]
   let path = leaf.dest.path

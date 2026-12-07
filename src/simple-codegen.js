@@ -697,6 +697,15 @@ let emitCode = (q, order) => {
 
 let cgList = xs => xs.map(x => x.key ? pretty(x) : String(x)).join(", ")
 
+// rt.init / rt.update of tmp i at the slot of statement q (q.fre: the
+// slot's vars), then the record field an aggregate is stored at
+// (q.dest.field, optimizer.elimCopies)
+let slotCall = (fn, i, q) => {
+  let xs = [i,...q.fre.map(quoteVar)]
+  if (q.dest?.field !== undefined) xs.push(JSON.stringify(q.dest.field))
+  return "rt."+fn+"(tmp"+xs.map(x => ","+x).join("")+")"
+}
+
 let emitStmListLowLevel = (q, scope) => {
   let buf = scope.buf
   for (let stm of q) {
@@ -845,10 +854,7 @@ let emitStmListLowLevel = (q, scope) => {
       let i = lhs.op
       let scope1 = scope // { buf, vars: [], filters: [] }
 
-          let xs = [i,...q.fre.map(quoteVar)]
-          let ys = xs.map(x => ","+x).join("")
-
-          buf.push("  rt.init(tmp"+ys+")("+ emitStmInit(q, scope1) + ")")
+          buf.push("  "+slotCall("init", i, q)+"("+ emitStmInit(q, scope1) + ")")
 
     } else if (stm.key == "declareTemp") {
 
@@ -870,10 +876,7 @@ let emitStmListLowLevel = (q, scope) => {
       let i = lhs.op
       let scope1 = scope // { buf, vars: [], filters: [] }
 
-          let xs = [i,...q.fre.map(quoteVar)]
-          let ys = xs.map(x => ","+x).join("")
-
-          buf.push("  rt.update(tmp"+ys+")("+ emitStmUpdate(q, scope1) + ")")
+          buf.push("  "+slotCall("update", i, q)+"("+ emitStmUpdate(q, scope1) + ")")
 
     } else if (stm.key == "return") {
 

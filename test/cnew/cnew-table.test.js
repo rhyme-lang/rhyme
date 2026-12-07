@@ -258,6 +258,17 @@ describe("generated code", () => {
     await check("{ data.*A.key: sum(data.*A.value) }", [], { data: [] })
   })
 
+  test("a folded record's fields are written in its record, boxed for now", async () => {
+    // each field at the slot then its name, a constant key
+    let q = "{ data.*A.key: { n: count(data.*A.value), total: sum(data.*A.value), hi: max(data.*A.value) } }"
+    for (let optLoopgen of [false, true]) {
+      let settings = { record: true, optLoopgen }
+      let code = await check(q, ["rh_slot(&tmp3, "], input, settings)
+      expect(code).not.toContain("rh_record(")
+      await check(q, [], { data: [] }, settings)
+    }
+  })
+
   test("a nested group-by: a copy's init makes the child table", async () => {
     let code = await check("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }",
       ["{ false, RH_TV_U64, NULL }", "{ true, RH_TV_TAB, &tt2_1 }", "rh_tab_put_i(", "rh_tab_child("])
