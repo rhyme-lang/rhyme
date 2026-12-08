@@ -2142,9 +2142,12 @@ static inline yyjson_doc *rh_load_json(const char *path) {
 
 // The query's runtime input (JS's `inp`): JSON text in argv[1], as the root
 // of its document. No argument is NULL -- undefined, as inp is when the query
-// is called without one.
+// is called without one. "@<path>" reads the text from the file at <path>
+// instead (no JSON text starts with @): for an input too large to pass as an
+// argument -- wasm's main() gets its arguments on a 64 KB stack.
 static inline yyjson_val *rh_read_input_json(int argc, char **argv) {
   if (argc < 2) return NULL;
+  if (argv[1][0] == '@') return yyjson_doc_get_root(rh_load_json(argv[1] + 1));
   yyjson_read_err err;
   yyjson_doc *doc = yyjson_read_opts(argv[1], strlen(argv[1]), 0, NULL, &err);
   if (!doc) {

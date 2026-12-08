@@ -56,6 +56,7 @@ let defaultSettings = {
   // backend selection -- simple-eval.js
   backend: "js",
   newCodegen: false,
+  target: "native", // c-new: "native" (an executable) or "wasm" (emcc), see cgen/build.js
 
   // js codegen -- simple-codegen.js, simple-loopgen.js, opt-loopgen.js
   loopGen: true,
@@ -92,6 +93,10 @@ let reset = (userSettings) => {
   // c-new would silently run JS
   if (settings.backend == "c-new" && settings.newCodegen)
     throw new Error("backend 'c-new' does not support newCodegen")
+  // only c-new compiles for a target other than this machine; the other
+  // backends would ignore the setting
+  if (settings.target != "native" && settings.backend != "c-new")
+    throw new Error(`target '${settings.target}' requires backend 'c-new'`)
 
   // c-new schedules with opt-loopgen by default, as the original C backend
   // does (new-codegen.js): it fuses the passes emitLoops runs one per

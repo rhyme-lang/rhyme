@@ -1641,9 +1641,15 @@ let emitCodeLowLevelC = (loops, ir) => {
 }
 
 // Write the emitted program, compile it, and resolve to a function that runs
-// the binary and returns its stdout. `explain` is the caller's explain record
-// (the same one the js backend attaches); the C file and binary paths are
+// the result and returns its stdout. `explain` is the caller's explain record
+// (the same one the js backend attaches); the C file and build products are
 // added to it.
+//
+// settings.target picks what to build (cgen/build.js): "native", an
+// executable run as a child process, or "wasm", a WebAssembly module built
+// with emcc -- <outFile>.js, its loader, and <outFile>.wasm -- run in a fresh
+// instance per call (cgen/wasm.js). Both take the input as JSON text in
+// argv[1] and print the result.
 let buildCount = 0
 
 let buildBinary = (code, settings = {}, explain = {}) => {
@@ -1651,21 +1657,29 @@ let buildBinary = (code, settings = {}, explain = {}) => {
   const path = require('path')
   const paths = require('./cgen/paths')
 
+  let target = settings.target || "native"
+  let wasm = target == "wasm"
+
   // The default name is unique per build: builds into one directory may run
   // concurrently (a test compiling under both loopgens, parallel jest workers
   // sharing out/), and the binary is run later, when its function is called.
   let outFile = settings.outFile || `tmp_${process.pid}_${buildCount++}`
   let outDir = settings.outDir || paths.defaultOutDir()
   let cFile = path.join(outDir, outFile + ".c")
-  let out = path.join(outDir, outFile)
+  let out = path.join(outDir, outFile + (wasm ? ".js" : ""))
 
-  // The input goes to the binary as JSON text in argv[1] (none: no argument,
-  // which it reads as undefined). Resolves to the raw stdout. An argument is
-  // size-limited (128 KB on Linux), so this is for small inputs.
+  // run(text): the build's main() on the input, JSON text or undefined,
+  // resolving to its stdout. Set once the build is done, which is before
+  // func is returned.
+  let run
+
+  // Resolves to the raw stdout. A native executable takes the input as JSON
+  // text in argv[1] (none: no argument, which it reads as undefined); an
+  // argument is size-limited (128 KB on Linux), so this is for small inputs.
+  // wasm takes it from a file in the instance's memory (cgen/wasm.js), and
+  // has no such limit.
   async function func(input) {
-    // path.resolve so that an absolute outDir works: a bare relative name
-    // would be looked up on PATH rather than in outDir
-    return build.run(path.resolve(out), input === undefined ? [] : [JSON.stringify(input)])
+    return run(input === undefined ? undefined : JSON.stringify(input))
   }
 
   func.explain = { ...explain, code }
@@ -1675,8 +1689,9 @@ let buildBinary = (code, settings = {}, explain = {}) => {
     await fs.writeFile(cFile, code)
 
     await build.compile({
-      cFile, out,
-      compiler: settings.compiler || "clang",
+      cFile, out, target,
+      // native: clang, as the generated code is tuned against it
+      compiler: settings.compiler || (wasm ? build.targetOf("wasm").compiler : "clang"),
       optFlags: settings.optFlags || ["-O3"],
       cFlags: settings.cFlags,
       includePaths: settings.includePaths,
@@ -1685,6 +1700,14 @@ let buildBinary = (code, settings = {}, explain = {}) => {
     })
     func.explain.cFile = cFile
     func.explain.binary = out
+    if (wasm) {
+      func.explain.wasm = out.replace(/\.js$/, "") + ".wasm"
+      run = await require('./cgen/wasm').loadWasm(out)
+    } else {
+      // path.resolve so that an absolute outDir works: a bare relative name
+      // would be looked up on PATH rather than in outDir
+      run = text => build.run(path.resolve(out), text === undefined ? [] : [text])
+    }
     return func
   }
 

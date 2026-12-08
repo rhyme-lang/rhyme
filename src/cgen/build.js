@@ -17,16 +17,33 @@ let run = (file, args) => {
   })
 }
 
-// Compile the vendored yyjson.c once into the shared cache and reuse it from
-// then on. A cache we cannot write to is not fatal: the caller falls back to
-// handing yyjson.c to the compiler directly, which is only slower.
-let buildYyjsonObject = async (compiler, optFlags) => {
+// The targets a C backend can compile for: "native", an executable for this
+// machine, and "wasm", a WebAssembly module built with Emscripten's emcc, run
+// in Node or a browser (see cgen/wasm.js). Each has its own compiler default
+// and its own cached yyjson object: a native object cannot be linked into a
+// wasm module, nor the other way round.
+let targets = {
+  native: { compiler: "gcc", yyjson: "yyjson.o" },
+  wasm: { compiler: process.env.EMCC || "emcc", yyjson: "yyjson.wasm.o" },
+}
+
+let targetOf = (target = "native") => {
+  let t = targets[target]
+  if (!t) throw new Error(`unknown C target '${target}', expected one of: ${Object.keys(targets).join(", ")}`)
+  return t
+}
+
+// Compile the vendored yyjson.c once per target into the shared cache and
+// reuse it from then on. A cache we cannot write to is not fatal: the caller
+// falls back to handing yyjson.c to the compiler directly, which is only
+// slower.
+let buildYyjsonObject = async (compiler, optFlags, target) => {
   const fs = require('fs').promises
   const path = require('path')
   const paths = require('./paths')
 
   let dir = paths.cacheDir()
-  let obj = path.join(dir, "yyjson.o")
+  let obj = path.join(dir, targetOf(target).yyjson)
   try {
     await fs.access(obj)
     return obj
@@ -42,23 +59,44 @@ let buildYyjsonObject = async (compiler, optFlags) => {
   return obj
 }
 
-// Memoized per process, on the promise, so concurrent queries neither stat the
-// cache repeatedly nor race each other to build the object.
-let yyjsonObjectPromise
+// Memoized per process and target, on the promise, so concurrent queries
+// neither stat the cache repeatedly nor race each other to build the object.
+let yyjsonObjectPromises = {}
 
-let yyjsonObject = (compiler, optFlags) => {
-  yyjsonObjectPromise ??= buildYyjsonObject(compiler, optFlags)
-  return yyjsonObjectPromise
+let yyjsonObject = (compiler, optFlags, target = "native") => {
+  yyjsonObjectPromises[target] ??= buildYyjsonObject(compiler, optFlags, target)
+  return yyjsonObjectPromises[target]
 }
 
 // Build the C runtime's compiled dependencies ahead of time, so that the first
 // query does not pay for it. Test runners and CI want this: jest gives each
 // test a few seconds, and compiling yyjson.c can eat that on its own.
 let prepareRuntime = async (settings = {}) => {
-  let compiler = settings.compiler || "gcc"
+  let target = settings.target || "native"
+  let compiler = settings.compiler || targetOf(target).compiler
   let optFlags = settings.optFlags || ["-O3"]
-  return yyjsonObject(compiler, optFlags)
+  return yyjsonObject(compiler, optFlags, target)
 }
+
+// Link flags for a wasm module. emcc writes <out> (the JS loader, a factory
+// function: MODULARIZE) and <out without .js>.wasm next to it. The loader
+// does not run main() on its own (INVOKE_RUN=0); cgen/wasm.js calls it
+// through callMain, once per instance. EXIT_RUNTIME flushes stdout when main
+// returns -- the result has no trailing newline, and would stay buffered.
+// FORCE_FILESYSTEM links the virtual filesystem even when the query reads no
+// file: stdout then goes through it, to the byte-level callback cgen/wasm.js
+// passes as Module.stdout, rather than line by line to console.log; and
+// loadJSON reads its files from it. Memory grows: the runtime's arena takes
+// 1 MB chunks, and the default heap is 16 MB.
+let wasmLinkFlags = [
+  "-sMODULARIZE=1",
+  "-sENVIRONMENT=web,node",
+  "-sINVOKE_RUN=0",
+  "-sEXIT_RUNTIME=1",
+  "-sFORCE_FILESYSTEM=1",
+  "-sALLOW_MEMORY_GROWTH=1",
+  "-sEXPORTED_RUNTIME_METHODS=callMain,FS",
+]
 
 // Assemble the compiler invocation and run it. The runtime ships inside this
 // package, so its include path comes from the package location -- not from the
@@ -67,7 +105,7 @@ let prepareRuntime = async (settings = {}) => {
 // -I<runtime>. Flags are arrays, one argv entry per element, so a path with
 // spaces stays intact.
 let compile = async ({ cFile, out, compiler, optFlags, cFlags, includePaths,
-  needsYYJSON, needsCublas, verbose }) => {
+  needsYYJSON, needsCublas, verbose, target = "native" }) => {
   let log = (s) => { if (verbose) console.error(s) }
 
   const paths = require('./paths')
@@ -81,7 +119,7 @@ let compile = async ({ cFile, out, compiler, optFlags, cFlags, includePaths,
   if (needsYYJSON) {
     flags.push(`-I${paths.yyjsonDir}`)
     try {
-      let yyjson = await yyjsonObject(compiler, optFlags)
+      let yyjson = await yyjsonObject(compiler, optFlags, target)
       log("Using yyjson built at " + yyjson)
       flags.push(yyjson)
     } catch (e) {
@@ -93,6 +131,7 @@ let compile = async ({ cFile, out, compiler, optFlags, cFlags, includePaths,
   // libm: the runtimes call fmod, trunc, ... On Linux/glibc they live in a
   // separate library; on macOS libSystem has them and -lm is a no-op.
   flags.push("-lm")
+  if (target == "wasm") flags.push(...wasmLinkFlags)
 
   // user flags last, so they win on conflicting options
   flags.push(...(cFlags || []))
@@ -104,4 +143,4 @@ let compile = async ({ cFile, out, compiler, optFlags, cFlags, includePaths,
   return performance.now() - t0
 }
 
-module.exports = { run, yyjsonObject, prepareRuntime, compile }
+module.exports = { run, targetOf, yyjsonObject, prepareRuntime, compile }
