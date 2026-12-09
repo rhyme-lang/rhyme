@@ -996,7 +996,8 @@ let compile = (q,userSettings={}) => {
   }
 
   // 7b. Trivial singles: a single that reduces over nothing is its argument
-  if (settings.inlineSingles && !settings.newCodegen && settings.backend == "js")
+  if (settings.inlineSingles && !settings.newCodegen &&
+      (settings.backend == "js" || settings.backend == "c-new"))
     q = optimizer.inlineSingles(q)
 
   if (settings.extractAssignments && !((settings.enableOptimizations && settings.schema) || settings.extractAssignmentsLate)) {

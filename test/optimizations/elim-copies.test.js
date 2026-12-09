@@ -30,9 +30,8 @@ test("a group-by's copy is stored in place", () => {
 test("reducers with an init and updates of objects qualify", () => {
   for (let op of ["sum", "count", "max", "min", "array"])
     expect(analyse(`{ data.*A.key: ${op}(data.*A.value) }`).dests).toEqual({ 0: "tmp1[K0]" })
-  // an object under a key: a record node, which is not a copy of an
-  // aggregate, so not a candidate
-  expect(analyse("{ data.*A.key: { total: sum(data.*A.value) } }")).toEqual({ dests: {}, elimUpdate: [], refused: {} })
+  // an object under a key: a record of aggregates, folded into its fields
+  expect(analyse("{ data.*A.key: { total: sum(data.*A.value) } }")).toEqual({ dests: { 0: "tmp1[K0].total" }, elimUpdate: [1], refused: {} })
   // as an update chain (record: false), the inner record keeps its
   // constant-key update (not a copy), and is itself stored in the outer result
   let r = analyse("{ data.*A.key: { total: sum(data.*A.value) } }", { record: false })

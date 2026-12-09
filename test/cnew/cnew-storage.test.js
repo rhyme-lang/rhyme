@@ -106,8 +106,11 @@ test("results that are not tables, and why", () => {
   let why = q => planResult(q).find(p => p.reason?.startsWith("result table"))?.reason
   expect(why("{ data.*A.key: array(data.*A.value) }")).toBe("result table: tmp0: collection reducer array")
   expect(why("{ data.*A.f: sum(data.*A.value) }")).toBe("result table: tmp0: key K0: f64")
-  // a record under each key: object construction, for now
-  expect(why("{ data.*A.key: { total: sum(data.*A.value) } }")).toBe("result table: tmp1: object construction")
+  // a record under each key, folded into its fields: see below
+  expect(why("{ data.*A.key: { total: sum(data.*A.value) } }")).toBe("result table: a record of aggregates stored in it")
+  // as an update chain (record: false): object construction, for now
+  expect(plan("{ data.*A.key: { total: sum(data.*A.value) } }", { elimCopies: true, record: false })
+    .find(p => p.reason?.startsWith("result table"))?.reason).toBe("result table: tmp1: object construction")
   // a record folded into its fields (settings.record): boxed until tables
   // have a column per field
   let rec = plan("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }", { elimCopies: true, record: true })

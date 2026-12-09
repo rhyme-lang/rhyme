@@ -279,8 +279,11 @@ describe("generated code", () => {
   test("own tables are read a key at a time", async () => {
     await check("{ data.*A.key: sum(data.*A.value) / count(data.*A.value) }", ["rh_tab_find_s(tmp0, ", "rh_tab_find_s(tmp1, "])
     await check("{ data.*A.key: { data.*A.cat: sum(data.*A.value) / count(data.*A.value) } }", ["RH_TAB_VAL(tmp0, rh_tab *, "])
-    // a record per key: the sum is an own table under the boxed record
-    await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["rh_tab_find_s(tmp0, "])
+    // a record per key, as an update chain (record: false): the sum is an own
+    // table under the boxed record
+    await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["rh_tab_find_s(tmp0, "], input, { record: false })
+    // as a record, folded into its fields: the sum is stored in the boxed record
+    await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["rh_slot(&tmp1, "])
   })
 
   test("reducers in a table: an entry exists once a value is there", async () => {

@@ -75,3 +75,16 @@ test("on by default, and can be switched off", () => {
   expect(singles(compile(q))).toEqual([]);
   expect(singles(compile(q, { inlineSingles: false })).length).toBe(1);
 });
+
+test("c-new agrees with js, and keeps no single", async () => {
+  const path = require("path");
+  let outDir = path.join(__dirname, "../../out/inline-singles");
+  for (let q of [
+    "[{ k: data.*A.key, o: data.*A.opt }]",
+    "[{ k: data.*A.key, n: { v: data.*A.value } }]",
+  ]) {
+    let f = await compile(rh([q]), { backend: "c-new", outDir });
+    expect(f.explain.code).not.toContain("rh_stateful_single");
+    expect(JSON.parse(await f({ data }))).toEqual(compile(rh([q]))({ data }));
+  }
+}, 60000);
