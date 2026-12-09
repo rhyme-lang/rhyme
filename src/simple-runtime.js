@@ -425,7 +425,10 @@ rt.stateful.single = x => s => { // error if more than one
   // In general, codegen must be careful not to produce
   // values multiple times in a grouped context (consider
   // e.g. count).
-  if (JSON.stringify(s) !== JSON.stringify(x))
+  //
+  // The same value again is the common case (a value repeated once per row
+  // of its group): compare by identity before serializing both.
+  if (s !== x && JSON.stringify(s) !== JSON.stringify(x))
     console.error("single value expected but got two: "+s+", "+x)
   return x
 }

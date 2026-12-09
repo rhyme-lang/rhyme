@@ -657,6 +657,49 @@ optimizer.elimCopies = (ir) => {
     return report
 }
 
+// ----- trivial singles (inlineSingles) -----
+//
+// extract0 wraps a plain value in a reducing position -- a record field, an
+// update's value -- in a reluctant single, so that the value is reduced over
+// any vars its context does not have:
+//
+//   [{ k: data.*A.key }]      tmp0[*A] = single(gen0[key])
+//                             tmp1[*A] = {}{ k: tmp0[*A] }
+//
+// When the single reduces over nothing -- no bound vars, and no vars it
+// projects out -- it holds exactly its argument, at each of its free vars,
+// which its readers have bound. It is then replaced with its argument:
+//
+//                             tmp0[*A] = {}{ k: gen0[key] }
+//
+// which saves a tmp per value, its write and its read, and single's check
+// for a second, different value. The original C backend does the same at
+// emit time (cgen/codegen.js, isTrivialSingle).
+//
+// Runs on the tree before extract2, so that assignments, filters and
+// their deps are extracted from the result as usual. q is a DAG (after
+// deduplicate): shared nodes stay shared.
+
+let isTrivialSingle = q => q.key == "stateful" && q.op == "single" && q.mode == "reluctant" &&
+    q.bnd?.length == 0 && (q.ext ?? []).length == 0
+
+optimizer.inlineSingles = (q) => {
+    let seen = new Map()
+    let go = q => {
+        if (seen.has(q)) return seen.get(q)
+        let res = q
+        if (isTrivialSingle(q)) {
+            res = go(q.arg[0])
+        } else if (q.arg) {
+            let arg = q.arg.map(go)
+            if (arg.some((e, i) => e !== q.arg[i])) res = { ...q, arg }
+        }
+        seen.set(q, res)
+        return res
+    }
+    return go(q)
+}
+
 
 /*
  TODO: 

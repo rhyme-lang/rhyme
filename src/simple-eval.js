@@ -20,10 +20,11 @@ let defaultSettings = {
 
   // frontend -- preprocess.js
   //
-  // Off by default: an all-constant-key record then desugars to a chain of
-  // stateful updates rather than a single pure node. The original C backend
-  // needs the pure node and opts back in below.
-  record: false,
+  // An all-constant-key record is a single record node, built in one step,
+  // rather than a chain of stateful updates that copies the object at each
+  // field and needs a pass of its own per field. The original C backend
+  // requires it: it lays a record out as one C value per field.
+  record: true,
 
   // analysis and extraction -- simple-eval.js
   altInfer: false,
@@ -45,6 +46,10 @@ let defaultSettings = {
   // (optimizer.elimCopies): the loopgens write the aggregate at its dest and
   // keep only the copy's init
   elimCopies: true,
+  // replace a single that reduces over nothing with its argument
+  // (optimizer.inlineSingles): a record field or update value that is a
+  // plain value is then computed where it is stored, not in a tmp of its own
+  inlineSingles: true,
 
   // backend selection -- simple-eval.js
   backend: "js",
@@ -77,14 +82,6 @@ let reset = (userSettings) => {
   settings = { ...defaultSettings, ...userSettings }
 
   checkBackend(settings.backend)
-
-  // The original C backend (cgen.generateC, shared by "c" and "cuda") builds
-  // record literals from the record node directly, one C value per field, so
-  // it needs the record setting even though the default is off. An explicit setting still
-  // wins -- this only supplies a different default.
-  if (userSettings?.record === undefined &&
-      (settings.backend == "c" || settings.backend == "cuda"))
-    settings.record = true
 
   prefixes = []
   path = []
@@ -979,6 +976,10 @@ let compile = (q,userSettings={}) => {
     // consolidation renames vars, which can make distinct nodes equal
     q = optimizer.deduplicate(q);
   }
+
+  // 7b. Trivial singles: a single that reduces over nothing is its argument
+  if (settings.inlineSingles && !settings.newCodegen && settings.backend == "js")
+    q = optimizer.inlineSingles(q)
 
   if (settings.extractAssignments && !((settings.enableOptimizations && settings.schema) || settings.extractAssignmentsLate)) {
     // 8. Extract assignments
