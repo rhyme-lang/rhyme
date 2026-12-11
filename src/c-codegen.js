@@ -1646,15 +1646,34 @@ let emitCodeLowLevelC = (loops, ir) => {
 // added to it.
 let buildCount = 0
 
+// The binary's name when settings.outFile gives none: a hash of the code, the
+// compiler and its flags. A program built before is reused, so rebuilding a
+// query, or rerunning a test suite, adds nothing to outDir and compiles
+// nothing. The runtime headers (rhyme_rt.h, yyjson.h) are not part of it:
+// after changing them, clear outDir to rebuild.
+let contentName = (code, settings) => {
+  const crypto = require('crypto')
+  let { compiler, optFlags, cFlags, includePaths } = settings
+  let key = JSON.stringify([code, compiler, optFlags, cFlags, includePaths])
+  return "rh_" + crypto.createHash("sha1").update(key).digest("hex").slice(0, 16)
+}
+
 let buildBinary = (code, settings = {}, explain = {}) => {
   const fs = require('fs').promises
   const path = require('path')
   const paths = require('./cgen/paths')
 
-  // The default name is unique per build: builds into one directory may run
-  // concurrently (a test compiling under both loopgens, parallel jest workers
-  // sharing out/), and the binary is run later, when its function is called.
-  let outFile = settings.outFile || `tmp_${process.pid}_${buildCount++}`
+  let buildSettings = {
+    compiler: settings.compiler || "clang",
+    optFlags: settings.optFlags || ["-O3"],
+    cFlags: settings.cFlags,
+    includePaths: settings.includePaths,
+  }
+  // An explicit outFile is built every time, over what is there. Otherwise
+  // the name is the content's (contentName), and an existing binary of that
+  // name is reused.
+  let cached = !settings.outFile
+  let outFile = settings.outFile || contentName(code, buildSettings)
   let outDir = settings.outDir || paths.defaultOutDir()
   let cFile = path.join(outDir, outFile + ".c")
   let out = path.join(outDir, outFile)
@@ -1670,21 +1689,47 @@ let buildBinary = (code, settings = {}, explain = {}) => {
 
   func.explain = { ...explain, code }
 
+  let compile = (cFile, out) => build.compile({
+    cFile, out, ...buildSettings,
+    needsYYJSON: true, // rhyme_rt.h includes yyjson.h unconditionally
+    verbose: settings.verbose,
+  })
+
   let writeAndCompile = async () => {
     await fs.mkdir(outDir, { recursive: true })
-    await fs.writeFile(cFile, code)
-
-    await build.compile({
-      cFile, out,
-      compiler: settings.compiler || "clang",
-      optFlags: settings.optFlags || ["-O3"],
-      cFlags: settings.cFlags,
-      includePaths: settings.includePaths,
-      needsYYJSON: true, // rhyme_rt.h includes yyjson.h unconditionally
-      verbose: settings.verbose,
-    })
     func.explain.cFile = cFile
     func.explain.binary = out
+
+    if (!cached) {
+      await fs.writeFile(cFile, code)
+      await compile(cFile, out)
+      return func
+    }
+
+    // built before: reuse it
+    try {
+      await fs.access(out)
+      return func
+    } catch (e) {}
+
+    // Build under names of this build's own, then rename the C file and the
+    // binary into place: builds into one directory run concurrently (a test
+    // compiling under both loopgens, parallel jest workers sharing out/), and
+    // the final name must only ever hold a complete binary. Two builds of the
+    // same program write the same files, so either rename may win.
+    let tmp = `${outFile}.${process.pid}.${buildCount++}.tmp`
+    let tmpC = path.join(outDir, tmp + ".c"), tmpOut = path.join(outDir, tmp)
+    await fs.writeFile(tmpC, code)
+    try {
+      await compile(tmpC, tmpOut)
+    } catch (e) {
+      // keep the C file for inspection, under its final name
+      await fs.rename(tmpC, cFile)
+      await fs.rm(tmpOut, { force: true })
+      throw e
+    }
+    await fs.rename(tmpC, cFile)
+    await fs.rename(tmpOut, out)
     return func
   }
 
