@@ -20,14 +20,16 @@ let analyse = (q, settings = {}) => {
   return { dests, elimUpdate: r.elimUpdate, refused }
 }
 
-test("a group-by's copy is stored in place", () => {
+// a group-by's copy is stored in place
+test("copyStoredInPlace", () => {
   // tmp0[K0] = sum(..); tmp1[] = {}{ K0: tmp0[K0] }
   let r = analyse("{ data.*A.key: sum(data.*A.value) }")
   expect(r.dests).toEqual({ 0: "tmp1[K0]" })
   expect(r.elimUpdate).toEqual([1])
 })
 
-test("reducers with an init and updates of objects qualify", () => {
+// reducers with an init and updates of objects qualify
+test("copyQualifyingAggregates", () => {
   for (let op of ["sum", "count", "max", "min", "array"])
     expect(analyse(`{ data.*A.key: ${op}(data.*A.value) }`).dests).toEqual({ 0: "tmp1[K0]" })
   // an object under a key: a record of aggregates, folded into its fields
@@ -39,14 +41,16 @@ test("reducers with an init and updates of objects qualify", () => {
   expect(r.refused[1]).toBe("constant key")
 })
 
-test("nested copies collapse onto the outermost result", () => {
+// nested copies collapse onto the outermost result
+test("copyNested", () => {
   // tmp0[K1,K0] = count; tmp1[K1] = {}{K0: tmp0[..]}; tmp2[] = {}{K1: tmp1[K1]}
   let r = analyse("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }")
   expect(r.dests).toEqual({ 0: "tmp2[K1][K0]", 1: "tmp2[K1]" })
   expect(r.elimUpdate).toEqual([1, 2])
 })
 
-test("an aggregate that may be undefined at a key is not stored", () => {
+// an aggregate that may be undefined at a key is not stored
+test("copyMaybeUndefined", () => {
   // the copy omits keys whose value is undefined; the aggregate would hold
   // them
   for (let op of ["first", "last", "single"])
@@ -56,7 +60,8 @@ test("an aggregate that may be undefined at a key is not stored", () => {
   expect(analyse("{ data.*A.key: sum(data.*A.value) + 1 }").refused[2]).toBe("tmp1 = single may be undefined")
 })
 
-test("other refusals: different keys, shared aggregates, extended bases", () => {
+// other refusals: different keys, shared aggregates, extended bases
+test("copyOtherRefusals", () => {
   // the aggregate is not keyed by the copy's key: a broadcast
   expect(analyse("{ data.*A.key: sum(other.*B.value) }").refused[1]).toMatch(/^keys differ/)
   // the aggregate is read by something besides the copy
@@ -68,7 +73,8 @@ test("other refusals: different keys, shared aggregates, extended bases", () => 
     .toContain("base is not a fresh {}")
 })
 
-test("results are unchanged, under both loopgens and for no rows", () => {
+// results are unchanged, under both loopgens and for no rows
+test("copyResultsUnchanged", () => {
   let data = [{ key: "a", value: 1 }, { key: "b", value: 2 }, { key: "a", value: 3 }]
   for (let q of ["{ data.*A.key: sum(data.*A.value) }", "{ data.*A.key: { data.*A.value: count(data.*A.key) } }"])
     for (let optLoopgen of [false, true]) {
@@ -80,13 +86,15 @@ test("results are unchanged, under both loopgens and for no rows", () => {
     }
 })
 
-test("the aggregate is written at its dest, and the copy's update is gone", () => {
+// the aggregate is written at its dest, and the copy's update is gone
+test("copyWrittenAtDest", () => {
   let code = compile(rh`{ data.*A.key: sum(data.*A.value) }`, { elimCopies: true }).explain.code
   expect(code).toContain("rt.update(tmp,1,K0)(rt.stateful.sum(")
   expect(code).not.toContain("rt.stateful.update(")
 })
 
-test("on by default, and can be switched off", () => {
+// on by default, and can be switched off
+test("elimCopiesSetting", () => {
   let q = rh`{ data.*A.key: sum(data.*A.value) }`
   expect(compile(q).explain.elimCopies.dests).toEqual([{ tmp: 0, at: "tmp1[K0]" }])
   let off = compile(q, { elimCopies: false })
@@ -98,7 +106,8 @@ test("on by default, and can be switched off", () => {
 
 let rows = [{ key: "a", cat: 1, value: 1 }, { key: "b", cat: 2, value: 2 }, { key: "a", cat: 2, value: 3 }]
 
-test("a record of aggregates is folded into its fields", () => {
+// a record of aggregates is folded into its fields
+test("recordFolded", () => {
   // tmp0[K0] = sum; tmp1[K0] = count; tmp2[] = {}{ K0: record(total, tmp0[K0], n, tmp1[K0]) }
   let r = analyse("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }", { record: true })
   expect(r.dests).toEqual({ 0: "tmp2[K0].total", 1: "tmp2[K0].n" })
@@ -108,7 +117,8 @@ test("a record of aggregates is folded into its fields", () => {
   expect(r.dests).toEqual({ 0: "tmp3[K1][K0].total", 1: "tmp3[K1][K0].n", 2: "tmp3[K1]" })
 })
 
-test("a record folds only if every field does", () => {
+// a record folds only if every field does
+test("recordFoldRefusals", () => {
   let why = q => Object.values(analyse(q, { record: true }).refused)
   // a field that may be undefined at a key (strict rule: by its reducer)
   expect(why("{ data.*A.key: { key: data.*A.key, total: sum(data.*A.value) } }"))
@@ -125,7 +135,8 @@ test("a record folds only if every field does", () => {
   expect(why("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) }? }")).toEqual(["maybe record"])
 })
 
-test("folded records give the same results", () => {
+// folded records give the same results
+test("recordFoldResultsUnchanged", () => {
   let qs = [
     "{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }",
     "{ data.*A.key: { n: count(data.*A.value), total: sum(data.*A.value), hi: max(data.*A.value), all: array(data.*A.value) } }",
@@ -143,7 +154,8 @@ test("folded records give the same results", () => {
     }
 })
 
-test("a folded field is written at the slot, then the field name", () => {
+// a folded field is written at the slot, then the field name
+test("recordFieldWrittenAtSlot", () => {
   let code = compile(rh`{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }`, { record: true }).explain.code
   expect(code).toContain(`rt.update(tmp,2,K0,"total")(rt.stateful.sum(`)
   expect(code).toContain(`rt.update(tmp,2,K0,"n")(rt.stateful.count(`)

@@ -17,7 +17,8 @@ let singles = (f) =>
     (a) => a.key == "stateful" && a.op == "single",
   );
 
-test("a value per row is stored directly", () => {
+// a value per row is stored directly
+test("perRowValueInlined", () => {
   // as an update chain (record: false), [{ k: .. }] was
   // tmp0[*A] = single(gen0[key]); tmp1[*A] = {}{ k: tmp0[*A] }
   let f = compile(rh`[{ k: data.*A.key, v: data.*A.value }]`, { record: false });
@@ -35,7 +36,8 @@ test("a value per row is stored directly", () => {
   ]);
 });
 
-test("a single that reduces is kept", () => {
+// a single that reduces is kept
+test("reducingSingleKept", () => {
   // under a group key the field is reduced over the group's rows (*A)
   expect(
     singles(compile(rh`{ data.*A.key: { v: data.*A.value } }`)).length,
@@ -46,7 +48,8 @@ test("a single that reduces is kept", () => {
   expect(singles(compile(rh`[{ v: single(data.*A.value) }]`)).length).toBe(1);
 });
 
-test("results are unchanged, under both loopgens, with and without records", () => {
+// results are unchanged, under both loopgens, with and without records
+test("inlineResultsUnchanged", () => {
   let qs = [
     "[{ k: data.*A.key, v: data.*A.value }]",
     "[{ k: data.*A.key, o: data.*A.opt }]", // an undefined field is skipped
@@ -70,13 +73,15 @@ test("results are unchanged, under both loopgens, with and without records", () 
       }
 });
 
-test("on by default, and can be switched off", () => {
+// on by default, and can be switched off
+test("inlineSinglesSetting", () => {
   let q = rh`[{ k: data.*A.key }]`;
   expect(singles(compile(q))).toEqual([]);
   expect(singles(compile(q, { inlineSingles: false })).length).toBe(1);
 });
 
-test("c-new agrees with js, and keeps no single", async () => {
+// c-new agrees with js, and keeps no single
+test("inlineSinglesCNew", async () => {
   const path = require("path");
   let outDir = path.join(__dirname, "../../out/inline-singles");
   for (let q of [

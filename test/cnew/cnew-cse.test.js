@@ -30,7 +30,8 @@ let emit = (loops, settings = {}, assignments = [{ fre: ["K"] }, { fre: ["K"] },
 
 let count = (code, s) => code.split(s).length - 1
 
-test("a get is computed once per block, and reused by nested blocks", () => {
+// a get is computed once per block, and reused by nested blocks
+test("getSharedPerBlock", () => {
   // for K in data: two updates both read data[K].value
   let x = get(get(data, v("K")), k("value"))
   let code = emit([loop("K", 0, data, [
@@ -48,7 +49,8 @@ test("a get is computed once per block, and reused by nested blocks", () => {
   expect(count(off, `rh_strv("value", 5)`)).toBe(2)
 })
 
-test("a write to a tmp invalidates reads through tmps", () => {
+// a write to a tmp invalidates reads through tmps
+test("tmpWriteKillsTmpReads", () => {
   // tmp0[K] read, tmp0 written, tmp0[K] read again: the second read must not
   // reuse the first
   let code = emit([loop("K", 0, data, [
@@ -59,7 +61,8 @@ test("a write to a tmp invalidates reads through tmps", () => {
   expect(count(code, "rh_get(tmp0, K)")).toBe(2)
 })
 
-test("a write to another tmp keeps reads through a tmp", () => {
+// a write to another tmp keeps reads through a tmp
+test("otherTmpWriteKeepsReads", () => {
   // tmp1 written between two reads of tmp0[K]: one read
   let code = emit([loop("K", 0, data, [
     update(1, sum(ref(0), ["K"])),
@@ -74,7 +77,8 @@ let objUpdate = (i, e0, vars, e2, mode) => ({
     arg: [e0, { key: "pure", op: "vars", arg: vars.map(v), vars }, e2] }],
 })
 
-test("an update that may alias another tmp's maps kills every read through a tmp", () => {
+// an update that may alias another tmp's maps kills every read through a tmp
+test("aliasingUpdateKillsTmpReads", () => {
   let reads = (...writes) => count(emit([loop("K", 0, data, [
     update(1, sum(ref(0), ["K"])),
     ...writes,
@@ -91,7 +95,8 @@ test("an update that may alias another tmp's maps kills every read through a tmp
   expect(reads(objUpdate(2, k({}), ["K", "K"], val))).toBe(1)
 })
 
-test("a loop that writes a tmp invalidates reads made before it", () => {
+// a loop that writes a tmp invalidates reads made before it
+test("loopWriteKillsEarlierReads", () => {
   // tmp0[K] read in the outer body, then an inner loop reads it before
   // writing it: from the inner loop's second iteration on, the outer read is
   // stale, so the inner one must read again
@@ -105,7 +110,8 @@ test("a loop that writes a tmp invalidates reads made before it", () => {
   expect(count(code, "rh_get(tmp0, K)")).toBe(2)
 })
 
-test("a loop's gen stands for a get only until its source is written", () => {
+// a loop's gen stands for a get only until its source is written
+test("genReusedUntilSourceWrite", () => {
   // for K in tmp0: tmp0[K] is gen0 until tmp0 is written
   let code = emit([loop("K", 0, ref(0), [
     update(1, sum(get(ref(0), v("K")), ["K"])),
@@ -118,7 +124,8 @@ test("a loop's gen stands for a get only until its source is written", () => {
 
 let ifIn = (x, i, g, body) => ({ key: "if", arg: [x, i, g], body })
 
-test("an if reuses a get already computed as its gen", () => {
+// an if reuses a get already computed as its gen
+test("ifReusesGen", () => {
   // other[K] read by an update, then `if K in other`: one rh_get, and the if's
   // gen is that local rather than a new gen1
   let code = emit([loop("K", 0, data, [
@@ -129,7 +136,8 @@ test("an if reuses a get already computed as its gen", () => {
   expect(code).not.toContain("gen1")
 })
 
-test("sibling ifs on one filter share their gen", () => {
+// sibling ifs on one filter share their gen
+test("siblingIfsShareGen", () => {
   // an if's gen is its get, bound before the if: a sibling if on the same
   // filter, in the same block, reuses it
   let body = () => ifIn("K", 1, other, [update(2, sum(get(other, v("K")), ["K"]))])
@@ -142,7 +150,8 @@ test("sibling ifs on one filter share their gen", () => {
   expect(off).toContain("rh_stateful_sum(*p")
 })
 
-test("a write to a loop's source kills reads through its gen", () => {
+// a write to a loop's source kills reads through its gen
+test("sourceWriteKillsGenReads", () => {
   // for K in tmp0: gen0 is tmp0[K], so gen0.x read, tmp0 written, gen0.x read
   // again must read twice (the get is tagged as filter 0, as soft mode does)
   let g = { ...get(ref(0), v("K")), filter: 0 }
@@ -155,7 +164,8 @@ test("a write to a loop's source kills reads through its gen", () => {
   expect(count(code, `rh_get(gen0, rh_strv("x", 1))`)).toBe(2)
 })
 
-test("reads that do not go through a tmp survive writes", () => {
+// reads that do not go through a tmp survive writes
+test("inputReadsSurviveWrites", () => {
   let x = get(get(data, v("K")), k("value"))
   let code = emit([loop("K", 0, data, [
     update(1, sum(x, ["K"])),
@@ -165,7 +175,8 @@ test("reads that do not go through a tmp survive writes", () => {
   expect(count(code, `rh_strv("value", 5)`)).toBe(1)
 })
 
-test("an entry made in a block is not visible after it", () => {
+// an entry made in a block is not visible after it
+test("blockEntriesScoped", () => {
   // sibling loops: each reads data[J].value inside its own block
   let x = get(get(other, v("J")), k("value"))
   let code = emit([
@@ -179,7 +190,8 @@ test("an entry made in a block is not visible after it", () => {
   expect(count(code, `rh_get(inp, rh_strv("data", 4))`)).toBe(1)
 })
 
-test("fresh containers are not shared", () => {
+// fresh containers are not shared
+test("freshContainersNotShared", () => {
   // two {} constants must stay two maps
   let code = emit([loop("K", 0, data, [
     update(1, sum(get(k({}), v("K")), ["K"])),

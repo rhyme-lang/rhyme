@@ -38,30 +38,34 @@ let input = {
 let parseOut = s => (s = s.trim()) == "undefined" ? undefined : JSON.parse(s)
 let viaJSON = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v, (k, x) => typeof x == "bigint" ? Number(x) : x))
 
-// compile q with c-new and with js; return both results and the C
+// compile q (query text, or a query) with c-new and with js; return both
+// results and the C
 let both = async (q, inp = input, sch = schema) => {
+  if (typeof q == "string") q = rh([q])
   let settings = { schema: sch }
-  let js = compile(rh([q]), settings)
-  let f = await compile(rh([q]), { ...settings, backend: "c-new", outDir })
+  let js = compile(q, settings)
+  let f = await compile(q, { ...settings, backend: "c-new", outDir })
   return { want: viaJSON(js(inp)), got: parseOut(await f(inp)), code: f.explain.code }
 }
 
 // q agrees with js, and its C contains each of `typed`
-let check = async (q, typed = []) => {
-  let { want, got, code } = await both(q)
+let check = async (q, typed = [], inp = input, sch = schema) => {
+  let { want, got, code } = await both(q, inp, sch)
   expect(got).toEqual(want)
   for (let t of typed) expect(code).toContain(t)
   return { got, code }
 }
 
-test("fields are read typed, in loops over typed JSON", async () => {
+// fields are read typed, in loops over typed JSON
+test("typedFieldReads", async () => {
   let { code } = await check("data.*A.value", ["rh_jit_begin", "rh_jget(gen0, \"value\", 5)"])
   expect(code).not.toContain("rh_iter_begin")
   // a string-keyed object: string keys
   await check("keys.*K.rate", ["rh_jit_next_s"])
 })
 
-test("arithmetic is in C, in the operation's type", async () => {
+// arithmetic is in C, in the operation's type
+test("typedArithmetic", async () => {
   await check("data.*A.value + 1", ["rh_j_u32(", " + 1)"])
   await check("data.*A.value - 2", ["rh_j_u32("])
   await check("data.*A.value * 2", ["rh_j_u32("])
@@ -73,7 +77,8 @@ test("arithmetic is in C, in the operation's type", async () => {
   await check("data.*A.f * 2", ["rh_j_f64("])
 })
 
-test("div and mod", async () => {
+// div and mod
+test("typedDivMod", async () => {
   await check("data.*A.value // 3", [" / 3)"])
   await check("data.*A.value % 7", [" % 7)"])
   await check("data.*A.s // 7", [" / 7)"])
@@ -82,7 +87,36 @@ test("div and mod", async () => {
   await check("data.*A.f // 2", ["trunc("])
 })
 
-test("comparisons are C conditions", async () => {
+// float mod, and constants: f32, -0
+test("typedFloatOps", async () => {
+  await check("data.*A.f % 2", ["fmod("])
+  await check(rh`data.*A.f * ${-0}`, ["-0.0"])
+  await check(rh`data.*A.f + ${0.1}`)
+})
+
+// u64, i64, i8, f32 and boolean fields
+test("typedWideAndNarrowTypes", async () => {
+  // (inputs clear of overflow: typed c-new computes in the operation's type)
+  let sch = typing.parseType`{ data: {*u32: {big: u64, w: i64, t: i8, x: f32, ok: boolean}} }`
+  let inp = { data: [
+    { big: 9007199254740000, w: -5, t: -50, x: 1.5, ok: true },
+    { big: 3, w: 7, t: 50, x: -0.25, ok: false },
+  ] }
+  await check("data.*A.big + 1", ["rh_j_u64("], inp, sch)
+  await check("data.*A.w * 3", ["rh_j_i64("], inp, sch)
+  await check("data.*A.t * 2", ["rh_j_i8("], inp, sch)
+  await check("data.*A.x * 2", ["rh_j_f32("], inp, sch)
+  // an f32 constant is a float literal
+  await check("data.*A.x + 0.5", ["0.5f"], inp, sch)
+  await check("any(data.*A.ok)", ["rh_j_boolean("], inp, sch)
+  await check("sum((data.*A.ok == true) & 1)", ["rh_j_boolean("], inp, sch)
+  // u64 against a signed type compares as f64
+  await check("sum((data.*A.big > data.*A.t) & 1)", ["(double)"], inp, sch)
+  await check("max(data.*A.big)", [], inp, sch)
+})
+
+// comparisons are C conditions
+test("typedComparisons", async () => {
   await check("sum((data.*A.value > 5) & data.*A.value)", [" > "])
   // mixed signedness compares in a common type: -300 < 10
   await check("sum((data.*A.s < data.*A.value) & 1)", ["(int64_t)"])
@@ -96,17 +130,22 @@ test("comparisons are C conditions", async () => {
   await check("{ *K: sum((data.*A.key == *K) & data.*A.value * keys.*K.rate) }", ["rh_str_eq"])
 })
 
-test("lookups with typed keys", async () => {
+// lookups with typed keys
+test("typedKeyLookups", async () => {
   await check("sum(data.*A.value * keys.(data.*A.key).rate)", ["rh_jget_s"])
   await check("data.(data.(2).cat).key", ["rh_jat"])
 })
 
-test("missing values: optional fields, and, orElse, ifElse", async () => {
+// missing values: optional fields, and, orElse, ifElse
+test("typedMissingValues", async () => {
   // opt is missing in data.(1)
   await check("data.*A.opt + 1", ["_p"])
   await check("data.*A.opt || 99")
   await check("(data.*A.opt > 3) & data.*A.key")
   await check("ifElse (data.*A.opt) (data.*A.value) 5")
+  // a choice between strings
+  await check(`ifElse (data.*A.b) (data.*A.key) "none"`)
+  await check(`ifElse (data.*A.opt) (data.*A.key) (data.*A.name)`)
   await check("sum(data.*A.opt)")
   await check("count(data.*A.opt)")
   // a choice between a string that is always there and one that may be
@@ -117,7 +156,8 @@ test("missing values: optional fields, and, orElse, ifElse", async () => {
   await check(`count((ifElse (data.*A.opt) (data.*A.name) (data.*A.key)) == "")`)
 })
 
-test("strings: concat, as keys", async () => {
+// strings: concat, as keys
+test("typedStrings", async () => {
   await check(`data.*A.key :: "-"`, ["rh_str_concat"])
   await check("{ data.*A.key: sum(data.*A.value) }")
   await check("{ data.*A.cat: count(data.*A.key) }")
@@ -129,7 +169,8 @@ let scalarTmp = code => {
   expect(code).not.toMatch(/rh_val tmp0 =/)
 }
 
-test("scalar tmps: reducers with no free vars are C locals", async () => {
+// scalar tmps: reducers with no free vars are C locals
+test("scalarTmps", async () => {
   let pending = []
   for (let q of [
     "sum(data.*A.value)", "sum(data.*A.s)", "sum(data.*A.f)", "product(data.*A.cat + 1)",
@@ -155,7 +196,8 @@ test("scalar tmps: reducers with no free vars are C locals", async () => {
   await check("{ total: sum(data.*A.value), n: count(data.*A.key), top: max(data.*A.cat) }")
 })
 
-test("scalar tmps: min / max over no values is the type's limit", async () => {
+// scalar tmps: min / max over no values is the type's limit
+test("scalarMinMaxEmpty", async () => {
   // js gives -Infinity / Infinity (printed null); typed, it is the limit
   let { got, code } = await both("max((data.*A.value > 100000000) & data.*A.value)")
   scalarTmp(code)
@@ -167,7 +209,8 @@ test("scalar tmps: min / max over no values is the type's limit", async () => {
   expect(got).toBe(null)
 })
 
-test("without a schema, or with unbox: false, values stay boxed", async () => {
+// without a schema, or with unbox: false, values stay boxed
+test("untypedStaysBoxed", async () => {
   let js = compile(rh`data.*A.value + 1`)
   let f = await compile(rh`data.*A.value + 1`, { backend: "c-new", outDir })
   expect(f.explain.code).toContain("rh_pure_plus")
@@ -177,7 +220,8 @@ test("without a schema, or with unbox: false, values stay boxed", async () => {
   expect(off.explain.code).not.toContain("uint32_t")
 })
 
-test("input that does not match the schema aborts", async () => {
+// input that does not match the schema aborts
+test("schemaViolationAborts", async () => {
   let run = async (q, inp) => {
     let f = await compile(rh([q]), { schema, backend: "c-new", outDir })
     return new Promise(resolve => cp.execFile(f.explain.binary, [JSON.stringify(inp)],
@@ -195,4 +239,33 @@ test("input that does not match the schema aborts", async () => {
   // a string where a number is expected
   r = await run("data.*A.value * 2", { ...input, data: [{ ...input.data[0], value: "x" }] })
   expect(r.stderr).toMatch(/expected u32, got string/)
+  // an integer-keyed object with a name that is not a number
+  let f = await compile(rh`data.*A.value`, { schema, backend: "c-new", outDir })
+  r = await new Promise(resolve => cp.execFile(f.explain.binary, [JSON.stringify({ ...input, data: { x: input.data[0] } })],
+    (err, stdout, stderr) => resolve({ code: err?.code ?? 0, stderr })))
+  expect(r.code).toBe(1)
+  expect(r.stderr).toMatch(/a key is not a number/)
+  // a float field missing
+  r = await run("data.*A.f * 2", missing)
+  expect(r.stderr).toMatch(/expected f64, got nothing/)
+})
+
+// an object keyed by integers: its names are read as numbers
+test("typedIntegerKeyedObject", async () => {
+  let sch = typing.parseType`{ data: {*u32: {v: u32}} }`
+  let inp = { data: { "3": { v: 1 }, "10": { v: 2 }, "0": { v: 4 } } }
+  await check("{ *A: data.*A.v + 1 }", ["rh_jit_next_i("], inp, sch)
+  await check("sum(data.*A.v * *A)", [], inp, sch)
+})
+
+// a JSON file may write integers as reals: 3.0 is an integer
+test("typedIntegersWrittenAsReals", async () => {
+  fs.mkdirSync(outDir, { recursive: true })
+  let file = path.join(outDir, "reals.json")
+  // not JSON.stringify, which would write 3.0 as 3
+  fs.writeFileSync(file, '[{"v": 3.0}, {"v": -2.0}, {"v": 4}]')
+  let sch = typing.parseType`{*u32: {v: i32}}`
+  let d = rh`loadJSON ${{ rhyme_ast: { xxkey: "const", xxop: file } }} ${sch}`
+  let { code } = await check(rh`sum(${d}.*A.v)`, ["rh_j_i32("], undefined)
+  expect(code).toContain("rh_load_json(")
 })

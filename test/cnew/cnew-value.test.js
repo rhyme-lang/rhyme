@@ -14,7 +14,8 @@ const { typing, types, props } = require("../../src/typing")
 
 let outDir = path.join(__dirname, "../../out/cnew-value")
 
-test("each representation boxes to the value it holds", async () => {
+// each representation boxes to the value it holds
+test("reprBoxing", async () => {
   // [C declaration, value, expected printed JSON]
   let cases = [
     ["uint8_t a = 200;", value.scalar("a", "u8"), "200"],
@@ -48,7 +49,8 @@ test("each representation boxes to the value it holds", async () => {
   expect(lines).toEqual(cases.map(([, , want]) => want))
 })
 
-test("C types and presence tests", () => {
+// C types and presence tests
+test("reprCTypes", () => {
   expect(cDeclType(value.boxed("x"))).toBe("rh_val")
   expect(cDeclType(value.scalar("x", "u32"))).toBe("uint32_t")
   expect(cDeclType(value.scalar("x", "boolean"))).toBe("bool")
@@ -62,7 +64,8 @@ test("C types and presence tests", () => {
   expect(() => value.scalar("x", "string")).toThrow(/no C type/)
 })
 
-test("types c-new computes as", () => {
+// types c-new computes as
+test("unboxedTypes", () => {
   let typeOf = (type, ps = []) => unboxedType({ type, props: ps })
   expect(typeOf(types.u32)).toBe("u32")
   expect(typeOf(types.f64)).toBe("f64")

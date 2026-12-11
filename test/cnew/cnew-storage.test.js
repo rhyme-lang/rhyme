@@ -18,18 +18,21 @@ let plan = (q, settings = {}) => {
   return planStorage(ir)
 }
 
-test("a scalar reducer with no free vars is a scalar", () => {
+// a scalar reducer with no free vars is a scalar
+test("scalarReducer", () => {
   expect(plan("sum(data.*A.value)")).toEqual([{ storage: "scalar", value: "u64" }])
   expect(plan("max(data.*A.f)")).toEqual([{ storage: "scalar", value: "f64" }])
   expect(plan("count(data.*A.key)")).toEqual([{ storage: "scalar", value: "u64" }])
 })
 
-test("a reducer that picks a string holds it as a scalar", () => {
+// a reducer that picks a string holds it as a scalar
+test("scalarPickedString", () => {
   expect(plan("first(data.*A.key)")).toEqual([{ storage: "scalar", value: "string" }])
   expect(plan("last(data.*A.key)")).toEqual([{ storage: "scalar", value: "string" }])
 })
 
-test("a reducer over an untyped argument stays boxed", () => {
+// a reducer over an untyped argument stays boxed
+test("untypedArgumentBoxed", () => {
   let untyped = typing.parseType`{data: {*u32: {value: u32}}, other: unknown}`
   let p = q => {
     let f = compile(rh([q]), { schema: untyped })
@@ -42,7 +45,8 @@ test("a reducer over an untyped argument stays boxed", () => {
   expect(p("count(data.*A.value)")).toEqual({ storage: "scalar", value: "u64" })
 })
 
-test("a grouped reducer is a table keyed by its free vars", () => {
+// a grouped reducer is a table keyed by its free vars
+test("groupedReducerTable", () => {
   let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }")
   expect(t0).toMatchObject({ storage: "table", value: "u64" })
   expect(t0.keys).toHaveLength(1)
@@ -55,7 +59,8 @@ test("a grouped reducer is a table keyed by its free vars", () => {
   expect(n.keys.map(k => k.split(": ")[1])).toEqual(["string", "u32"])
 })
 
-test("what stays boxed, and why", () => {
+// what stays boxed, and why
+test("boxedReasons", () => {
   // no schema: every type is unknown
   let f = compile(rh`sum(data.*A.value)`)
   expect(planStorage({ ...f.explain.ir, settings: {} })[0]).toMatchObject({ storage: "boxed" })
@@ -71,7 +76,8 @@ test("what stays boxed, and why", () => {
   expect(plan("sum(data.*A.value)", { unbox: false })).toEqual([{ storage: "boxed", reason: "unbox: false" }])
 })
 
-test("settings.tables = false keeps tables boxed", () => {
+// settings.tables = false keeps tables boxed
+test("tablesOff", () => {
   let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { tables: false })
   expect(t0).toEqual({ storage: "boxed", reason: "tables: false" })
   expect(t1).toEqual({ storage: "boxed", reason: "object construction" })
@@ -85,14 +91,16 @@ test("settings.tables = false keeps tables boxed", () => {
 // aggregate, and is the table
 let planResult = q => plan(q, { elimCopies: true })
 
-test("a group-by's result is a table its aggregate is stored in", () => {
+// a group-by's result is a table its aggregate is stored in
+test("resultTable", () => {
   expect(planResult("{ data.*A.key: sum(data.*A.value) }")).toEqual([
     { storage: "stored", tmp: 1, level: 1 },
     { storage: "table", keys: [expect.stringMatching(/: string$/)], value: "u64" },
   ])
 })
 
-test("a nested group-by is one table, a level per key", () => {
+// a nested group-by is one table, a level per key
+test("resultTableNested", () => {
   // tmp0[K1,K0] = count; tmp1[K1] = {}{K0: tmp0[..]}; tmp2 = {}{K1: tmp1[K1]}
   let [leaf, copy, root] = planResult("{ data.*A.key: { data.*A.cat: count(data.*A.value) } }")
   expect(root).toMatchObject({ storage: "table", value: "u64" })
@@ -102,7 +110,8 @@ test("a nested group-by is one table, a level per key", () => {
   expect(copy).toEqual({ storage: "stored", tmp: 2, level: 1 })
 })
 
-test("results that are not tables, and why", () => {
+// results that are not tables, and why
+test("resultTableRefusals", () => {
   let why = q => planResult(q).find(p => p.reason?.startsWith("result table"))?.reason
   expect(why("{ data.*A.key: array(data.*A.value) }")).toBe("result table: tmp0: collection reducer array")
   expect(why("{ data.*A.f: sum(data.*A.value) }")).toBe("result table: tmp0: key K0: f64")
@@ -123,7 +132,8 @@ test("results that are not tables, and why", () => {
   expect(planResult("{ data.*A.key: array(data.*A.value) }")[0]).toEqual({ storage: "boxed", reason: "stored in tmp1" })
 })
 
-test("aggregates a computed value reads stay tables of their own", () => {
+// aggregates a computed value reads stay tables of their own
+test("computedValueOwnTables", () => {
   // the average: two tables, and a third for the quotient, read by a copy
   // that is not eliminated (its value may be undefined)
   let [sum, count, avg, res] = planResult("{ data.*A.key: sum(data.*A.value) / count(data.*A.value) }")
