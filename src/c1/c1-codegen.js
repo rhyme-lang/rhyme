@@ -1,4 +1,4 @@
-const { quoteVar, debug, trace, print, inspect, error, warn } = require("./utils")
+const { quoteVar, debug, trace, print, inspect, error, warn } = require("../utils")
 
 exports.generate = (ir) => {
     let assignmentStms = ir.assignmentStms

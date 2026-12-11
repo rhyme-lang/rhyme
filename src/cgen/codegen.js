@@ -6,7 +6,7 @@ const { csv } = require("./csv")
 const { json } = require("./json")
 const { printEmitter } = require("./print")
 
-const { generate } = require("../new-codegen")
+const { generate } = require("../c1/new-codegen")
 const { typing, types, typeSyms } = require('../typing')
 const { sets } = require('../shared')
 const { pretty, prettyType } = require('../prettyprint')

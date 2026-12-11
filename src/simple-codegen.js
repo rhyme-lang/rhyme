@@ -1,6 +1,6 @@
 const { sets } = require('./shared')
 const { scc } = require('./scc')
-const { generate } = require('./new-codegen')
+const { generate } = require('./c1/new-codegen')
 const { runtime } = require('./simple-runtime')
 const { pretty, prettyType } = require('./prettyprint')
 const { typing, types, typeSyms } = require('./typing')

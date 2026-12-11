@@ -2,9 +2,9 @@ let api = {}
 exports.api = api
 exports.pipe = pipe
 
-const codegen = require('./c1-codegen')
-const new_codegen = require('./new-codegen')
-const ir = require('./c1-ir')
+const codegen = require('./c1/c1-codegen')
+const new_codegen = require('./c1/new-codegen')
+const ir = require('./c1/c1-ir')
 const graphics = require('./graphics')
 
 const simpleEval = require('./simple-eval')

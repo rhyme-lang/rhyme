@@ -1,6 +1,6 @@
-const { quoteVar, debug, trace, print, inspect, error, warn } = require("./utils")
-const { scc } = require('./scc')
-const { runtime } = require('./simple-runtime')
+const { quoteVar, debug, trace, print, inspect, error, warn } = require("../utils")
+const { scc } = require('../scc')
+const { runtime } = require('../simple-runtime')
 
 // The new codegen guarantees the following key features:
 //    1. statement (assignment) will only be emitted once

@@ -17,9 +17,9 @@
 // ignore them.
 
 const { api } = require('../src/rhyme')
-const codegen = require('../src/c1-codegen')
-const new_codegen = require('../src/new-codegen')
-const ir = require('../src/c1-ir')
+const codegen = require('../src/c1/c1-codegen')
+const new_codegen = require('../src/c1/new-codegen')
+const ir = require('../src/c1/c1-ir')
 const simpleEval = require('../src/simple-eval')
 const { ast } = require('../src/shared')
 

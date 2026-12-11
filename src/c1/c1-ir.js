@@ -1,7 +1,7 @@
-const { quoteVar, debug, trace, print, inspect, error, warn } = require("./utils")
-const { parse } = require("./parser")
-const { ops, ast } = require("./shared")
-const { resolveHole } = require("./preprocess")
+const { quoteVar, debug, trace, print, inspect, error, warn } = require("../utils")
+const { parse } = require("../parser")
+const { ops, ast } = require("../shared")
+const { resolveHole } = require("../preprocess")
 
 
 let quoteConst = e => {
