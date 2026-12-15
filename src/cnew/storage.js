@@ -5,15 +5,17 @@
 //   scalar   a tmp with no free vars, as a C local of its value's type
 //            (c-codegen.js, "scalar tmps")
 //   table    a typed hash table (rh_tab in rhyme_rt.h, one level per key)
-//            of values of one type. Two kinds:
+//            of values of one type, { keys, value }. Two kinds:
 //            - a tmp keyed by its free vars (an aggregate per group)
 //            - a result object that optimizer.elimCopies made the dest of
 //              one aggregate: keyed by the aggregate's dest path, its fre
-//              empty (see result tables)
+//              empty (see result tables) -- or of a record's fields: then a
+//              column per field, { keys, fields: [{ name, type, tmp }] }
 //   stored   an aggregate, or a copy nesting it, that elimCopies stores in a
 //            result table: { tmp, level }, the table and how many of its
 //            keys lead to it (the aggregate's values are at the last level,
-//            a copy's objects are the child tables at its level)
+//            a copy's objects are the child tables at its level); a
+//            record's field also has col, its column
 //
 // settings.cnewUnboxTables = false keeps tables boxed, as "cnewUnboxTables: false".
 //
@@ -114,35 +116,76 @@ let planTmp = (q, filters) => {
 // one key each: R's keys are the leaf's dest path, and the leaf and copies
 // are stored in it. The leaf must be a table value as an aggregate of its own
 // would be, keyed by that path.
+//
+// Or R holds a record of aggregates (settings.record), which elimCopies
+// folds into its fields: each field is a leaf, at the same path, stored at
+// its dest.field. The table's last level then has a column per field, in the
+// record's order, each of its field's type (rh_ttype cols, rhyme_rt.h); each
+// field must be a table value as above.
 
 // the constant {}
 let isEmptyObject = q => q.key == "const" && typeof q.op == "object" && q.op !== null &&
   !Array.isArray(q.op) && Object.keys(q.op).length == 0
 
+// the leaves stored in root r -- the copies nesting them are updates
+// elimCopies eliminated; anything else stored in r is a leaf
+let leavesOf = (assignments, members) => members.filter(i => !assignments[i].elimUpdate)
+
+// The fields of the record stored in root r, in the record's order:
+// [{ name, tmp }], or null if its leaves are not a record's fields. The
+// record is the value of the copy that held it, r or one of the copies
+// stored in it.
+let recordFields = (assignments, r, members) => {
+  let leaves = leavesOf(assignments, members)
+  if (!leaves.every(i => assignments[i].dest.field !== undefined)) return null
+  let copy = [r, ...members].map(i => assignments[i])
+    .find(q => q.key == "update" && q.arg[2].key == "record")
+  if (!copy) return null
+  let rec = copy.arg[2]
+  let fields = []
+  for (let j = 0; j < rec.arg.length; j += 2) {
+    let name = rec.arg[j].op
+    let tmp = leaves.find(i => assignments[i].dest.field === name)
+    if (tmp === undefined) return null
+    fields.push({ name, tmp })
+  }
+  return fields.length == leaves.length ? fields : null
+}
+
+// the plan of leaf i as a table value keyed by its dest path
+let leafPlan = (assignments, filters, i) => planTmp({ ...assignments[i], dest: undefined, fre: assignments[i].dest.path }, filters)
+
 // why root r cannot be a table, or null; members: the tmps stored in it
 let resultTableRefusal = (assignments, filters, r, members) => {
   let root = assignments[r]
   if (root.fre.length > 0) return "keyed by " + root.fre.join(", ")
-  // the copies nesting the leaf are updates elimCopies eliminated; anything
-  // else stored in r is a leaf
-  let leaves = members.filter(i => !assignments[i].elimUpdate)
-  if (leaves.some(i => assignments[i].dest.field !== undefined)) return "a record of aggregates stored in it"
-  if (leaves.length != 1) return `${leaves.length} aggregates stored in it`
-  let leaf = assignments[leaves[0]]
-  let path = leaf.dest.path
-  // each copy is one key below the one before, on the leaf's path
-  let copies = members.filter(i => i != leaves[0]).map(i => assignments[i].dest.path)
+  let leaves = leavesOf(assignments, members)
+  let fields = null
+  if (leaves.some(i => assignments[i].dest.field !== undefined)) {
+    fields = recordFields(assignments, r, members)
+    if (!fields) return "aggregates stored in it are not one record's fields"
+    // the runtime reads field names as C strings
+    let nul = fields.find(f => f.name.includes("\0"))
+    if (nul) return "field name " + JSON.stringify(nul.name) + " has a NUL"
+  } else if (leaves.length != 1) return `${leaves.length} aggregates stored in it`
+  let path = assignments[leaves[0]].dest.path
+  if (!leaves.every(i => assignments[i].dest.path.join() == path.join()))
+    return "a record's fields at different paths"
+  // each copy is one key below the one before, on the leaves' path
+  let copies = members.filter(i => !leaves.includes(i)).map(i => assignments[i].dest.path)
   let nests = copies.length == path.length - 1 &&
     copies.every(p => p.length < path.length && p.every((v, j) => v == path[j])) &&
     new Set(copies.map(p => p.length)).size == copies.length
   if (!nests) return "copies do not nest on tmp" + leaves[0] + "'s path"
   // each copy's init (r's own too) is a new empty object, which the table's
   // level is: a child table, or the table itself
-  let starts = [r, ...members.filter(i => i != leaves[0])].map(i => assignments[i])
+  let starts = [r, ...members.filter(i => !leaves.includes(i))].map(i => assignments[i])
   if (!starts.every(q => q.key == "update" && isEmptyObject(q.arg[0])))
     return "a copy starts from a non-empty object"
-  let plan = planTmp({ ...leaf, dest: undefined, fre: path }, filters)
-  if (plan.storage != "table") return `tmp${leaves[0]}: ${plan.reason}`
+  for (let { name, tmp } of fields ?? [{ tmp: leaves[0] }]) {
+    let plan = leafPlan(assignments, filters, tmp)
+    if (plan.storage != "table") return (name !== undefined ? `field ${name}: ` : "") + `tmp${tmp}: ${plan.reason}`
+  }
   return null
 }
 
@@ -154,10 +197,19 @@ let planResultTables = (assignments, filters, plans) => {
     r = Number(r)
     let why = resultTableRefusal(assignments, filters, r, ms)
     if (why) { plans[r] = { storage: "boxed", reason: "result table: " + why }; continue }
-    let leaf = ms.find(i => !assignments[i].elimUpdate)
-    let { keys, value } = planTmp({ ...assignments[leaf], dest: undefined, fre: assignments[leaf].dest.path }, filters)
-    plans[r] = { storage: "table", keys, value }
-    for (let i of ms) plans[i] = { storage: "stored", tmp: r, level: assignments[i].dest.path.length }
+    let stored = i => ({ storage: "stored", tmp: r, level: assignments[i].dest.path.length })
+    for (let i of ms) plans[i] = stored(i)
+    let fields = recordFields(assignments, r, ms)
+    if (fields) {
+      // a column per field, in the record's order
+      let cols = fields.map(({ name, tmp }) => ({ name, type: leafPlan(assignments, filters, tmp).value, tmp }))
+      plans[r] = { storage: "table", keys: leafPlan(assignments, filters, fields[0].tmp).keys, fields: cols }
+      fields.forEach(({ tmp }, k) => { plans[tmp] = { ...stored(tmp), col: k } })
+    } else {
+      let leaf = ms.find(i => !assignments[i].elimUpdate)
+      let { keys, value } = leafPlan(assignments, filters, leaf)
+      plans[r] = { storage: "table", keys, value }
+    }
   }
 }
 

@@ -99,6 +99,28 @@ test("resultTable", () => {
   ])
 })
 
+// a record of aggregates per key, folded into its fields (settings.record):
+// a column per field, in the record's order, each of its field's type
+test("resultTableRecord", () => {
+  expect(planResult("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }")).toEqual([
+    { storage: "stored", tmp: 2, level: 1, col: 0 },
+    { storage: "stored", tmp: 2, level: 1, col: 1 },
+    { storage: "table", keys: ["K0: string"], fields: [{ name: "total", type: "u64", tmp: 0 }, { name: "n", type: "u64", tmp: 1 }] },
+  ])
+  // one field is a record too
+  expect(planResult("{ data.*A.key: { total: sum(data.*A.value) } }")[1])
+    .toEqual({ storage: "table", keys: ["K0: string"], fields: [{ name: "total", type: "u64", tmp: 0 }] })
+  // nested: the record at the last level, the copy nesting it at level 1
+  let [lo, n, copy, root] = planResult("{ data.*A.key: { data.*A.cat: { lo: min(data.*A.f), n: count(data.*A.value) } } }")
+  expect(root).toEqual({ storage: "table", keys: ["K1: string", "K0: u32"],
+    fields: [{ name: "lo", type: "f64", tmp: 0 }, { name: "n", type: "u64", tmp: 1 }] })
+  expect([lo, n, copy]).toEqual([
+    { storage: "stored", tmp: 3, level: 2, col: 0 },
+    { storage: "stored", tmp: 3, level: 2, col: 1 },
+    { storage: "stored", tmp: 3, level: 1 },
+  ])
+})
+
 // a nested group-by is one table, a level per key
 test("resultTableNested", () => {
   // tmp0[K1,K0] = count; tmp1[K1] = {}{K0: tmp0[..]}; tmp2 = {}{K1: tmp1[K1]}
@@ -115,18 +137,16 @@ test("resultTableRefusals", () => {
   let why = q => planResult(q).find(p => p.reason?.startsWith("result table"))?.reason
   expect(why("{ data.*A.key: array(data.*A.value) }")).toBe("result table: tmp0: collection reducer array")
   expect(why("{ data.*A.f: sum(data.*A.value) }")).toBe("result table: tmp0: key K0: f64")
-  // a record under each key, folded into its fields: see below
-  expect(why("{ data.*A.key: { total: sum(data.*A.value) } }")).toBe("result table: a record of aggregates stored in it")
-  // as an update chain (record: false): object construction, for now
+  // a record per key as an update chain (record: false): object
+  // construction, for now (folded into its fields, it is a table: see
+  // resultTableRecord)
   expect(plan("{ data.*A.key: { total: sum(data.*A.value) } }", { elimCopies: true, record: false })
     .find(p => p.reason?.startsWith("result table"))?.reason).toBe("result table: tmp1: object construction")
-  // a record folded into its fields (settings.record): boxed until tables
-  // have a column per field
-  let rec = plan("{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }", { elimCopies: true, record: true })
-  expect(rec).toEqual([
+  // a record whose fields cannot be table values: the field is named
+  expect(planResult("{ data.*A.f: { total: sum(data.*A.value), n: count(data.*A.value) } }")).toEqual([
     { storage: "boxed", reason: "stored in tmp2" },
     { storage: "boxed", reason: "stored in tmp2" },
-    { storage: "boxed", reason: "result table: a record of aggregates stored in it" },
+    { storage: "boxed", reason: "result table: field total: tmp0: key K0: f64" },
   ])
   // what is stored in a result that is not a table stays boxed
   expect(planResult("{ data.*A.key: array(data.*A.value) }")[0]).toEqual({ storage: "boxed", reason: "stored in tmp1" })

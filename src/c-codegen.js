@@ -981,13 +981,23 @@ let tabValType = t => t == "string" ? "rh_str" : cTypeOf(t)
 let ttSym = (i, level) => `tt${i}_${level}`
 
 // the level types of table tmp<i> (into statics, before main) and the table
-// (into main)
+// (into main). A record table's last level has a column per field:
+//   static const uint8_t tt<i>_<l>_cols[] = { RH_TV_*, ... };
+//   static const char *const tt<i>_<l>_names[] = { "name", ... };
+//   static const rh_ttype tt<i>_<l> = { str_keys, 0, NULL, n, tt<i>_<l>_cols, tt<i>_<l>_names };
 let declareTable = (statics, buf, i) => {
-  let { keys, value: t } = storage[i]
+  let { keys, value: t, fields } = storage[i]
   for (let l = keys.length - 1; l >= 0; l--) {
     let last = l == keys.length - 1
     let strKeys = keyType(keys[l]) == "string"
-    statics.push(`static const rh_ttype ${ttSym(i, l)} = { ${strKeys}, ${last ? tvTag[t] : "RH_TV_TAB"}, ${last ? "NULL" : "&" + ttSym(i, l + 1)} };`)
+    let tt = ttSym(i, l)
+    if (last && fields) {
+      statics.push(`static const uint8_t ${tt}_cols[] = { ${fields.map(f => tvTag[f.type]).join(", ")} };`)
+      statics.push(`static const char *const ${tt}_names[] = { ${fields.map(f => cStr(f.name).lit).join(", ")} };`)
+      statics.push(`static const rh_ttype ${tt} = { ${strKeys}, 0, NULL, ${fields.length}, ${tt}_cols, ${tt}_names };`)
+    } else {
+      statics.push(`static const rh_ttype ${tt} = { ${strKeys}, ${last ? tvTag[t] : "RH_TV_TAB"}, ${last ? "NULL" : "&" + ttSym(i, l + 1)} };`)
+    }
   }
   c.declarePtr(buf)("rh_tab", tmpSym(i), c.call("rh_tab_new", "&" + ttSym(i, 0)))
 }
@@ -1072,14 +1082,29 @@ let tabPut = (scope, i, keys) => {
   return { tab, pos, created, path, deps }
 }
 
-// the cell of a table's values at a position, as an lvalue
-let tabCell = (i, tab, pos) => `RH_TAB_VAL(${tab}, ${tabValType(storage[i].value)}, ${pos})`
+// The column of table tmp<i> that statement q writes, { k, t }: for a
+// record table the column of q's field (q.dest.field), else the one column.
+let tabCol = (i, q) => {
+  let fields = storage[i].fields
+  if (!fields) return { k: 0, t: storage[i].value }
+  let k = fields.findIndex(f => f.name === q.dest?.field)
+  if (k < 0) throw new Error("c-new: internal: tmp" + i + " has no field " + q.dest?.field + " -- " + pretty(q))
+  return { k, t: fields[k].type }
+}
+
+// the cell of column col of a table's values at a position, as an lvalue
+let tabCell = (i, tab, pos, col) => storage[i].fields
+  ? `RH_TAB_COL(${tab}, ${tabValType(col.t)}, ${col.k}, ${pos})`
+  : `RH_TAB_VAL(${tab}, ${tabValType(col.t)}, ${pos})`
 
 // init tmp<i>[fre...] where tmp<i> is a table. fre is the statement's path,
 // its length the level written:
 //   0         the root's own init ({}): the table is there already
 //   < levels  a copy elimCopies stored in it: its object is the child table
-//   = levels  the value: a new entry starts at the reducer's start value
+//   = levels  the value: a new entry starts at the reducer's start value. A
+//             record's entry starts whole, whichever field's init puts it:
+//             every column at its field's start value -- those not 0, as
+//             rh_tab_add zeroes them
 let emitTableInit = (stm, scope) => {
   let [lhs, q] = stm.arg
   let i = lhs.op
@@ -1095,7 +1120,15 @@ let emitTableInit = (stm, scope) => {
   if (q.key != "stateful") throw new Error("c-new: internal: table value is not a reducer -- " + pretty(q))
   // put already in this block: the entry, and its start, are there
   if (created == "false") return
-  c.if(buf)(created, buf => c.stmt(buf)(c.assign(tabCell(i, tab, pos), initValue(q, storage[i].value))))
+  let fields = storage[i].fields
+  if (!fields) {
+    let col = tabCol(i, q)
+    c.if(buf)(created, buf => c.stmt(buf)(c.assign(tabCell(i, tab, pos, col), initValue(q, col.t))))
+    return
+  }
+  let starts = fields.map((f, k) => [tabCell(i, tab, pos, { k, t: f.type }), initValue(assignments[f.tmp], f.type)])
+    .filter(([, v]) => v != "0")
+  if (starts.length) c.if(buf)(created, buf => starts.forEach(([cell, v]) => c.stmt(buf)(c.assign(cell, v))))
 }
 
 // update tmp<i>[fre...] where tmp<i> is a table: the value's reducer, the
@@ -1105,7 +1138,8 @@ let emitTableUpdate = (stm, scope) => {
   let i = lhs.op
   if (q.key != "stateful" || q.fre.length != storage[i].keys.length)
     throw new Error("c-new: internal: unexpected table update -- " + pretty(q))
-  let t = storage[i].value
+  let col = tabCol(i, q)
+  let t = col.t
   let x = reducerArg(q, t, scope)
   let keys = tabKeys(scope, i, q.fre)
   // with an init, the entry is there before any update
@@ -1116,7 +1150,7 @@ let emitTableUpdate = (stm, scope) => {
     // block's
     open: (buf, inBlock) => {
       let { tab, pos, created } = tabPut(inBlock ? { ...childScope(scope), buf } : scope, i, keys)
-      return { lv: tabCell(i, tab, pos), isNew: noInit ? created : null }
+      return { lv: tabCell(i, tab, pos, col), isNew: noInit ? created : null }
     },
   })
 }
@@ -1155,9 +1189,16 @@ let tabKeyOf = (scope, key, kt, trusted = false) => {
 // the value at position pos of the last level `tab` of table tmp<i>: present
 // where pos >= 0, and read only then, so no use can read past the table --
 // or, exists: at an entry known to exist, as is
+//
+// For a record table, the value is the record at the position: its row,
+// boxed (rh_rowv), which reads the fields in place.
 let tabCellValue = (scope, i, tab, pos, deps, exists = false) => {
+  if (storage[i].fields) {
+    let row = c.call("rh_rowv", tab, `(uint32_t)${pos}`)
+    return bind(scope, exists ? value.boxed(row, { deps, maybeMissing: false }) : value.boxed(`(${pos} >= 0 ? ${row} : rh_undef)`, { deps }))
+  }
   let t = storage[i].value
-  let cell = tabCell(i, tab, pos)
+  let cell = tabCell(i, tab, pos, { k: 0, t })
   if (exists) return bind(scope, t == "string" ? value.str(cell, { deps, maybeMissing: false }) : value.scalar(cell, t, { deps }))
   if (t == "string") return bind(scope, value.str(`(${pos} >= 0 ? ${cell} : rh_no_str)`, { deps }))
   return bind(scope, value.scalar(`(${pos} >= 0 ? ${cell} : 0)`, t, { present: `${pos} >= 0`, deps }))
@@ -1231,6 +1272,8 @@ let emitTabLoop = (stm, scope, srcV, body, genDeps, keyDeps) => {
   let kt = levelKeyType(ti, level)
   let vt = typeof i == "number" ? unboxedTypeOf(filters[i].arg[1]) : null
   if (!(kt == "string" ? vt == "string" : isIntegerType(vt))) return false
+  // a record's level: read through rh_iter, which gives its rows
+  if (isLastLevel(ti, level) && storage[ti].fields) return false
   let t = srcV.expr
   let v = cVar(v1)
   let gen = genSym(i)

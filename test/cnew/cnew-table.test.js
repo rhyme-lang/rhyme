@@ -354,16 +354,63 @@ test("genResultTable", async () => {
   await check("{ data.*A.key: sum(data.*A.value) }", [], { data: [] })
 })
 
-// a folded record's fields are written in its record, boxed for now
+// a folded record's fields are the columns of its result table, in the
+// record's order, each written at the key's position
 test("genFoldedRecord", async () => {
-  // each field at the slot then its name, a constant key
   let q = "{ data.*A.key: { n: count(data.*A.value), total: sum(data.*A.value), hi: max(data.*A.value) } }"
   for (let optLoopgen of [false, true]) {
     let settings = { record: true, optLoopgen }
-    let code = await check(q, ["rh_slot(&tmp3, "], input, settings)
+    let code = await check(q, [
+      "static const uint8_t tt3_0_cols[] = { RH_TV_U64, RH_TV_U64, RH_TV_U32 };",
+      'static const char *const tt3_0_names[] = { "n", "total", "hi" };',
+      "static const rh_ttype tt3_0 = { true, 0, NULL, 3, tt3_0_cols, tt3_0_names };",
+      "RH_TAB_COL(tmp3, uint64_t, 0, ", "RH_TAB_COL(tmp3, uint64_t, 1, ", "RH_TAB_COL(tmp3, uint32_t, 2, ",
+      "rh_tabv(tmp3)"], input, settings)
+    expect(code).not.toContain("rh_slot")
     expect(code).not.toContain("rh_record(")
     await check(q, [], { data: [] }, settings)
   }
+})
+
+// a record's entry starts whole, whichever field's init puts it: every
+// column whose start is not 0 (rh_tab_add zeroes the rest)
+test("genRecordStarts", async () => {
+  let q = "{ data.*A.key: { lo: min(data.*A.f), hi: max(data.*A.f), p: product(data.*A.value), n: count(data.*A.value), s: sum(data.*A.f) } }"
+  for (let optLoopgen of [false, true]) {
+    let code = await check(q, [], input, { optLoopgen })
+    let starts = ["RH_TAB_COL(tmp5, double, 0, q", ") = INFINITY", "RH_TAB_COL(tmp5, double, 1, q", ") = -INFINITY", "RH_TAB_COL(tmp5, uint64_t, 2, q", ") = 1"]
+    for (let t of starts) expect(code).toContain(t)
+    // each field's init writes them all: one if per init
+    let inits = code.split("\n").filter(l => l.includes("// init tmp5[K0]."))
+    expect(inits.length).toBe(5)
+    expect(code).not.toMatch(/RH_TAB_COL\(tmp5, \w+, [34], q\d+\) = 0/)
+  }
+})
+
+// records under integer keys and at a nested level; a record of one field
+test("genRecordTables", async () => {
+  await check("{ data.*A.cat: { total: sum(data.*A.f), n: count(data.*A.value) } }", ["{ false, 0, NULL, 2, tt2_0_cols, tt2_0_names }"])
+  let nested = "{ data.*A.key: { data.*A.cat: { total: sum(data.*A.value), lo: min(data.*A.f) } } }"
+  let code = await check(nested, ["{ false, 0, NULL, 2, tt3_1_cols, tt3_1_names }", "{ true, RH_TV_TAB, &tt3_1 }", "rh_tab_child("])
+  expect(code).not.toContain("rh_slot")
+  await check(nested, [], { data: [] })
+  await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["{ true, 0, NULL, 1, tt1_0_cols, tt1_0_names }"])
+})
+
+// a record table read: a get gives the row (rh_rowv), its fields by name;
+// a loop over it walks the rows with rh_iter
+test("genRecordReads", async () => {
+  let group = "{ data.*A.key: { total: sum(data.*A.value), n: count(data.*A.value) } }"
+  await check(`${group}.a`, ["rh_tab_find_s(tmp2, ", "rh_rowv(tmp2, "])
+  await check(`${group}.a.total`, ["rh_rowv(tmp2, "])
+  await check(`${group}.zz`)
+  await check(`${group}.zz.n`)
+  await check(`sum(${group}.*B.total)`, ["rh_iter_begin("])
+  await check(`{ data.*B.key: ${group}.(data.*B.key).n }`)
+  let nested = "{ data.*A.key: { data.*A.cat: { total: sum(data.*A.value), n: count(data.*A.value) } } }"
+  await check(`${nested}.a.(1)`, ["rh_rowv("])
+  await check(`${nested}.a.(2).n`)
+  await check(`${nested}.b.(1)`)
 })
 
 // a nested group-by: a copy's init makes the child table
@@ -381,8 +428,9 @@ test("genOwnTableReads", async () => {
   // a record per key, as an update chain (record: false): the sum is an own
   // table under the boxed record
   await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["rh_tab_find_s(tmp0, "], input, { record: false })
-  // as a record, folded into its fields: the sum is stored in the boxed record
-  await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["rh_slot(&tmp1, "])
+  // as a record, folded into its fields: the sum is the record table's column
+  let code = await check("{ data.*A.key: { total: sum(data.*A.value) } }", ["RH_TAB_COL(tmp1, uint64_t, 0, "])
+  expect(code).not.toContain("rh_slot")
 })
 
 // reducers in a table: an entry exists once a value is there
