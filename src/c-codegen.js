@@ -144,7 +144,7 @@ let childScope = scope => ({
 // tables of the blocks around it, and reads that local instead. The key is the
 // C text itself: the operands are leaves, so it is short, and it identifies
 // equal steps whatever IR nodes they came from (a genref's fallback, a soft
-// get, a filter's generator). settings.cse = false turns the reuse off, not
+// get, a filter's generator). settings.cnewCSE = false turns the reuse off, not
 // the locals.
 //
 // Nothing moves: a step is computed where it is emitted, so conditional
@@ -193,7 +193,7 @@ let kill = (scope, name) => {
     for (let [k, v] of l.entries) if (v.deps.has(name)) l.entries.delete(k)
 }
 
-let cseOn = () => settings.cse !== false
+let cseOn = () => settings.cnewCSE !== false
 
 // The key of a value in the table: its C text, with the representation and
 // presence it is read with.
@@ -286,9 +286,9 @@ let killWrites = (scope, stms) => { for (let d of stms.flatMap(killsOf)) kill(sc
 //
 // An operation is typed when its arguments convert to its type (asType);
 // otherwise it is the boxed rh_pure_<op>, with JS semantics, as without a
-// schema. settings.unbox = false keeps every value boxed.
+// schema. settings.cnewUnbox = false keeps every value boxed.
 
-let unboxOn = () => settings.unbox !== false
+let unboxOn = () => settings.cnewUnbox !== false
 
 // the Rhyme type an IR node's value is computed as (cnew/types.js
 // unboxedType), or null: boxed
@@ -869,7 +869,7 @@ const typeMax = {
 }
 
 // the start value of a reducer with an init, in the state's type t
-let startValue = (q, t) => {
+let initValue = (q, t) => {
   let s = { sum: "0", product: "1", count: "0", all: "true", min: typeMax[t], max: typeMin[t] }[q.op]
   if (s === undefined) throw new Error("c-new: internal: no start value for " + q.op)
   return s
@@ -877,7 +877,7 @@ let startValue = (q, t) => {
 
 // init tmp<i>: the reducer's start value, and present
 let emitScalarInit = (i, buf) => {
-  c.stmt(buf)(c.assign(tmpSym(i), startValue(assignments[i], storage[i].value)))
+  c.stmt(buf)(c.assign(tmpSym(i), initValue(assignments[i], storage[i].value)))
   if (hasFlag(i)) c.stmt(buf)(c.assign(tmpSym(i) + "_p", "true"))
 }
 
@@ -1095,7 +1095,7 @@ let emitTableInit = (stm, scope) => {
   if (q.key != "stateful") throw new Error("c-new: internal: table value is not a reducer -- " + pretty(q))
   // put already in this block: the entry, and its start, are there
   if (created == "false") return
-  c.if(buf)(created, buf => c.stmt(buf)(c.assign(tabCell(i, tab, pos), startValue(q, storage[i].value))))
+  c.if(buf)(created, buf => c.stmt(buf)(c.assign(tabCell(i, tab, pos), initValue(q, storage[i].value))))
 }
 
 // update tmp<i>[fre...] where tmp<i> is a table: the value's reducer, the
@@ -1651,7 +1651,7 @@ let buildCount = 0
 // query, or rerunning a test suite, adds nothing to outDir and compiles
 // nothing. The runtime headers (rhyme_rt.h, yyjson.h) are not part of it:
 // after changing them, clear outDir to rebuild.
-let contentName = (code, settings) => {
+let outFileName = (code, settings) => {
   const crypto = require('crypto')
   let { compiler, optFlags, cFlags, includePaths } = settings
   let key = JSON.stringify([code, compiler, optFlags, cFlags, includePaths])
@@ -1673,7 +1673,7 @@ let buildBinary = (code, settings = {}, explain = {}) => {
   // the name is the content's (contentName), and an existing binary of that
   // name is reused.
   let cached = !settings.outFile
-  let outFile = settings.outFile || contentName(code, buildSettings)
+  let outFile = settings.outFile || outFileName(code, buildSettings)
   let outDir = settings.outDir || paths.defaultOutDir()
   let cFile = path.join(outDir, outFile + ".c")
   let out = path.join(outDir, outFile)

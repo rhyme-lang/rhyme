@@ -361,7 +361,7 @@ test("genSharedPositions", async () => {
   // init and update in one block: one put
   let q = "{ data.*A.key: sum(data.*A.value) }"
   expect(count(await check(q, [], input, fused), /rh_tab_put_s\(/g)).toBe(1)
-  expect(count(await check(q, [], input, { ...fused, cse: false }), /rh_tab_put_s\(/g)).toBe(2)
+  expect(count(await check(q, [], input, { ...fused, cnewCSE: false }), /rh_tab_put_s\(/g)).toBe(2)
   // a level's child table too: the update reuses the init's chain
   let nested = "{ data.*A.key: { data.*A.cat: count(data.*A.value) } }"
   let code = await check(nested, [], input, fused)

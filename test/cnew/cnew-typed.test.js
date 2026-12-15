@@ -209,13 +209,13 @@ test("scalarMinMaxEmpty", async () => {
   expect(got).toBe(null)
 })
 
-// without a schema, or with unbox: false, values stay boxed
+// without a schema, or with cnewUnbox: false, values stay boxed
 test("untypedStaysBoxed", async () => {
   let js = compile(rh`data.*A.value + 1`)
   let f = await compile(rh`data.*A.value + 1`, { backend: "c-new", outDir })
   expect(f.explain.code).toContain("rh_pure_plus")
   expect(parseOut(await f(input))).toEqual(js(input))
-  let off = await compile(rh`data.*A.value + 1`, { schema, unbox: false, backend: "c-new", outDir })
+  let off = await compile(rh`data.*A.value + 1`, { schema, cnewUnbox: false, backend: "c-new", outDir })
   expect(off.explain.code).not.toContain("rh_jit")
   expect(off.explain.code).not.toContain("uint32_t")
 })

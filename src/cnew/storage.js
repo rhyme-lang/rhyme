@@ -15,7 +15,7 @@
 //            keys lead to it (the aggregate's values are at the last level,
 //            a copy's objects are the child tables at its level)
 //
-// settings.tables = false keeps tables boxed, as "tables: false".
+// settings.cnewUnboxTables = false keeps tables boxed, as "cnewUnboxTables: false".
 //
 // A tmp is unboxed only when every part has a concrete type (cnew/types.js
 // unboxedType): its value a number or boolean and, for a table, each key an
@@ -35,7 +35,7 @@
 // key's type fits a level (c-codegen.js, reading tables), otherwise through
 // its boxed view, rh_tabv.
 //
-// settings.unbox = false keeps everything boxed.
+// settings.cnewUnbox = false keeps everything boxed.
 
 const { cTypes, isIntegerType, unboxedType } = require("./types")
 const { prettyType } = require("../prettyprint")
@@ -163,10 +163,10 @@ let planResultTables = (assignments, filters, plans) => {
 
 // ir: simple-eval's backendIR (settings, filters, assignments)
 let planStorage = ir => {
-  if (ir.settings?.unbox === false) return ir.assignments.map(() => ({ storage: "boxed", reason: "unbox: false" }))
+  if (ir.settings?.cnewUnbox === false) return ir.assignments.map(() => ({ storage: "boxed", reason: "cnewUnbox: false" }))
   let plans = ir.assignments.map(q => planTmp(q, ir.filters))
-  if (ir.settings?.tables === false)
-    return plans.map(p => p.storage == "table" ? { storage: "boxed", reason: "tables: false" } : p)
+  if (ir.settings?.cnewUnboxTables === false)
+    return plans.map(p => p.storage == "table" ? { storage: "boxed", reason: "cnewUnboxTables: false" } : p)
   planResultTables(ir.assignments, ir.filters, plans)
   return plans
 }

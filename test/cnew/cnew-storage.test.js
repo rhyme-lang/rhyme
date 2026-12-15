@@ -73,16 +73,16 @@ test("boxedReasons", () => {
   // a value that is not a number, boolean or picked string
   expect(plan("first(data.*A)")[0]).toEqual({ storage: "boxed", reason: "value object" })
   // switched off
-  expect(plan("sum(data.*A.value)", { unbox: false })).toEqual([{ storage: "boxed", reason: "unbox: false" }])
+  expect(plan("sum(data.*A.value)", { cnewUnbox: false })).toEqual([{ storage: "boxed", reason: "cnewUnbox: false" }])
 })
 
-// settings.tables = false keeps tables boxed
+// settings.cnewUnboxTables = false keeps tables boxed
 test("tablesOff", () => {
-  let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { tables: false })
-  expect(t0).toEqual({ storage: "boxed", reason: "tables: false" })
+  let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { cnewUnboxTables: false })
+  expect(t0).toEqual({ storage: "boxed", reason: "cnewUnboxTables: false" })
   expect(t1).toEqual({ storage: "boxed", reason: "object construction" })
   // scalars do not depend on it
-  expect(plan("sum(data.*A.value)", { tables: false })).toEqual([{ storage: "scalar", value: "u64" }])
+  expect(plan("sum(data.*A.value)", { cnewUnboxTables: false })).toEqual([{ storage: "scalar", value: "u64" }])
   // all's value can go missing again: no table for it
   expect(plan("{ data.*A.key: all(data.*A.value > 1) }")[0]).toEqual({ storage: "boxed", reason: "all in a table" })
 })

@@ -62,6 +62,17 @@ let defaultSettings = {
   optLoopgen: false, // schedule with opt-loopgen instead of emitLoops (c-new: true, see reset)
   elimProjections: true,
 
+  // c-new codegen -- c-codegen.js, cnew/storage.js
+  // within a C block, compute a step (a get, a lookup by path) once and
+  // reuse its local, rather than once per use
+  cnewCSE: true,
+  // values and tmps of a concrete type (from the schema) in plain C
+  // storage, rather than boxed
+  cnewUnbox: true,
+  // with cnewUnbox: tmps keyed by concrete types as typed tables (rh_tab),
+  // rather than boxed objects
+  cnewUnboxTables: true,
+
   // the c backend defaults its own settings at the point of use,
   // see reset() in cgen/codegen.js and cgen/collections.js
 }

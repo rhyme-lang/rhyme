@@ -41,11 +41,11 @@ test("getSharedPerBlock", () => {
   // data is read once, at the top; data[K] is the loop's gen0
   expect(count(code, `rh_get(inp, rh_strv("data", 4))`)).toBe(1)
   expect(count(code, `rh_get(gen0, rh_strv("value", 5))`)).toBe(1)
-  // cse: false: one read per use
+  // cnewCSE: false: one read per use
   let off = emit([loop("K", 0, data, [
     update(1, sum(x, ["K"])),
     update(2, sum(x, ["K"])),
-  ])], { cse: false })
+  ])], { cnewCSE: false })
   expect(count(off, `rh_strv("value", 5)`)).toBe(2)
 })
 
@@ -145,7 +145,7 @@ test("siblingIfsShareGen", () => {
   expect(count(code, ", K);")).toBe(1)
   expect(count(code, "if (!rh_is_undef(e3))")).toBe(2)
   // with cse off each if gets its own, and the body reads its own too
-  let off = emit([loop("K", 0, data, [body(), body()])], { cse: false })
+  let off = emit([loop("K", 0, data, [body(), body()])], { cnewCSE: false })
   expect(count(off, ", K);")).toBe(4)
   expect(off).toContain("rh_stateful_sum(*p")
 })
