@@ -70,7 +70,7 @@ test("outerJoinDomainKeys", () => {
 })
 
 test("floatGroupKeys", () => {
-  // summed, not listed: JS visits the integer-like key first, c-new keeps
+  // summed, not listed: JS visits the integer-like key first, the c backend keeps
   // insertion order (a documented divergence)
   let q = rh`sum(${{ "data.*A": rh`count data.*A` }}.*K & *K)`
   expect(run(q, { data: [1.5, 2] }, typing.parseType("{data: [f64]}"))).toBe(3.5)

@@ -7,8 +7,8 @@ const { preproc } = require('./preprocess')
 const { runtime } = require('./simple-runtime')
 const { pretty, setEmitPseudoState, emitPseudo } = require('./prettyprint')
 const cOld = require('./c-old/codegen')
-const { emitCodeLowLevelC, buildBinary } = require('./c-codegen')
-const { planStorage } = require('./cnew/storage')
+const { emitCodeLowLevelC, buildBinary } = require('./c/codegen')
+const { planStorage } = require('./c/storage')
 const { typing, types, typeSyms } = require('./typing')
 const { optimizer } = require('./optimizer')
 
@@ -59,19 +59,19 @@ let defaultSettings = {
 
   // js codegen -- simple-codegen.js, simple-loopgen.js, opt-loopgen.js
   loopGen: true,
-  optLoopgen: false, // schedule with opt-loopgen instead of emitLoops (c-new: true, see reset)
+  optLoopgen: false, // schedule with opt-loopgen instead of emitLoops (c: true, see reset)
   elimProjections: true,
 
-  // c-new codegen -- c-codegen.js, cnew/storage.js
+  // the c backend -- c/codegen.js, c/storage.js
   // within a C block, compute a step (a get, a lookup by path) once and
   // reuse its local, rather than once per use
-  cnewCSE: true,
+  cCSE: true,
   // values and tmps of a concrete type (from the schema) in plain C
   // storage, rather than boxed
-  cnewUnbox: true,
-  // with cnewUnbox: tmps keyed by concrete types as typed tables (rh_tab),
+  cUnbox: true,
+  // with cUnbox: tmps keyed by concrete types as typed tables (rh_tab),
   // rather than boxed objects
-  cnewUnboxTables: true,
+  cUnboxTables: true,
 
   // the c backend defaults its own settings at the point of use,
   // see reset() in c-old/codegen.js and c-old/collections.js
@@ -96,19 +96,19 @@ let reset = (userSettings) => {
 
   checkBackend(settings.backend)
 
-  // c-new generates C from loopgen's output, so it cannot run without it
-  if (settings.backend == "c-new" && !settings.loopGen)
-    throw new Error("backend 'c-new' requires loopGen")
+  // the c backend generates C from loopgen's output, so it cannot run without it
+  if (settings.backend == "c" && !settings.loopGen)
+    throw new Error("backend 'c' requires loopGen")
   // newCodegen returns a JS function before the backend is consulted, so
-  // c-new would silently run JS
-  if (settings.backend == "c-new" && settings.newCodegen)
-    throw new Error("backend 'c-new' does not support newCodegen")
+  // the c backend would silently run JS
+  if (settings.backend == "c" && settings.newCodegen)
+    throw new Error("backend 'c' does not support newCodegen")
 
-  // c-new schedules with opt-loopgen by default, as the c-old backend
+  // the c backend schedules with opt-loopgen by default, as the c-old backend
   // does (new-codegen.js): it fuses the passes emitLoops runs one per
   // assignment, and C pays for each pass. Only a default: an explicit
   // setting wins.
-  if (userSettings?.optLoopgen === undefined && settings.backend == "c-new")
+  if (userSettings?.optLoopgen === undefined && settings.backend == "c")
     settings.optLoopgen = true
 
   prefixes = []
@@ -884,8 +884,8 @@ let compile = (q,userSettings={}) => {
 
   reset(userSettings)
 
-  // c-new handles genrefs, as the js backend does; the other backends do not
-  if (settings.newCodegen || (settings.backend != "js" && settings.backend != "c-new")) {
+  // the c backend handles genrefs, as the js backend does; the other backends do not
+  if (settings.newCodegen || (settings.backend != "js" && settings.backend != "c")) {
     settings.extractAssignments = true
     settings.extractFiltersHard = false
   }
@@ -1008,7 +1008,7 @@ let compile = (q,userSettings={}) => {
 
   // 7b. Trivial singles: a single that reduces over nothing is its argument
   if (settings.inlineSingles && !settings.newCodegen &&
-      (settings.backend == "js" || settings.backend == "c-new"))
+      (settings.backend == "js" || settings.backend == "c"))
     q = optimizer.inlineSingles(q)
 
   if (settings.extractAssignments && !((settings.enableOptimizations && settings.schema) || settings.extractAssignmentsLate)) {
@@ -1038,7 +1038,7 @@ let compile = (q,userSettings={}) => {
   // 9b. Copies of aggregates: store the aggregate in the copy's place
   let copies
   if (settings.elimCopies && settings.extractAssignments && settings.loopGen && !settings.newCodegen &&
-      (settings.backend == "js" || settings.backend == "c-new"))
+      (settings.backend == "js" || settings.backend == "c"))
     copies = optimizer.elimCopies({ assignments, filters, vars, q })
 
   // 10. Compute legal order of assignments
@@ -1143,8 +1143,8 @@ let compile = (q,userSettings={}) => {
 
     let loops = settings.optLoopgen ? scheduleC2(q) : emitLoops(q,order)
 
-    if (settings.backend == "c-new") {
-      // where each tmp lives (cnew/storage.js): planned once, used by the
+    if (settings.backend == "c") {
+      // where each tmp lives (c/storage.js): planned once, used by the
       // emitter and shown in the explain record
       backendIR.storage = planStorage(backendIR)
       code = emitCodeLowLevelC(loops, backendIR)
@@ -1174,7 +1174,7 @@ let compile = (q,userSettings={}) => {
     pseudo, code, elimCopies: copies
   }
 
-  if (settings.backend == "c-new") {
+  if (settings.backend == "c") {
     explain.storage = backendIR.storage
     return buildBinary(code, settings, explain)
   }

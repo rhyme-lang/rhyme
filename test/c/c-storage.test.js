@@ -1,9 +1,9 @@
-// Storage plan for c-new tmps (src/cnew/storage.js): which tmps can be
+// Storage plan for the c backend's tmps (src/c/storage.js): which tmps can be
 // unboxed, given the types the checker annotated, and why the rest stay boxed.
 
 const { rh } = require("../../src/parser")
 const { compile } = require("../../src/simple-eval")
-const { planStorage } = require("../../src/cnew/storage")
+const { planStorage } = require("../../src/c/storage")
 const { typing } = require("../../src/typing")
 
 let schema = typing.parseType`{data: {*u32: {key: string, cat: u32, value: u32, f: f64, m: u32 | string}}}`
@@ -73,16 +73,16 @@ test("boxedReasons", () => {
   // a value that is not a number, boolean or picked string
   expect(plan("first(data.*A)")[0]).toEqual({ storage: "boxed", reason: "value object" })
   // switched off
-  expect(plan("sum(data.*A.value)", { cnewUnbox: false })).toEqual([{ storage: "boxed", reason: "cnewUnbox: false" }])
+  expect(plan("sum(data.*A.value)", { cUnbox: false })).toEqual([{ storage: "boxed", reason: "cUnbox: false" }])
 })
 
-// settings.cnewUnboxTables = false keeps tables boxed
+// settings.cUnboxTables = false keeps tables boxed
 test("tablesOff", () => {
-  let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { cnewUnboxTables: false })
-  expect(t0).toEqual({ storage: "boxed", reason: "cnewUnboxTables: false" })
+  let [t0, t1] = plan("{ data.*A.key: sum(data.*A.value) }", { cUnboxTables: false })
+  expect(t0).toEqual({ storage: "boxed", reason: "cUnboxTables: false" })
   expect(t1).toEqual({ storage: "boxed", reason: "object construction" })
   // scalars do not depend on it
-  expect(plan("sum(data.*A.value)", { cnewUnboxTables: false })).toEqual([{ storage: "scalar", value: "u64" }])
+  expect(plan("sum(data.*A.value)", { cUnboxTables: false })).toEqual([{ storage: "scalar", value: "u64" }])
   // all's value can go missing again: no table for it
   expect(plan("{ data.*A.key: all(data.*A.value > 1) }")[0]).toEqual({ storage: "boxed", reason: "all in a table" })
 })

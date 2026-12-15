@@ -1,5 +1,5 @@
-// Value representations of the c-new backend (src/cnew/value.js) and the
-// types they are chosen from (src/cnew/types.js).
+// Value representations of the c backend (src/c/value.js) and the
+// types they are chosen from (src/c/types.js).
 //
 // The boxing test compiles a small C program that declares a value of each
 // representation and prints it boxed, so the conversions are checked by the
@@ -8,11 +8,11 @@
 const fs = require("fs")
 const path = require("path")
 const build = require("../../src/c-utils/build")
-const { value, asBoxed, cDeclType, guard, presentOf } = require("../../src/cnew/value")
-const { unboxedType, mayBeMissing } = require("../../src/cnew/types")
+const { value, asBoxed, cDeclType, guard, presentOf } = require("../../src/c/value")
+const { unboxedType, mayBeMissing } = require("../../src/c/types")
 const { typing, types, props } = require("../../src/typing")
 
-let outDir = path.join(__dirname, "../../out/cnew-value")
+let outDir = path.join(__dirname, "../../out/c-value")
 
 // each representation boxes to the value it holds
 test("reprBoxing", async () => {
@@ -64,7 +64,7 @@ test("reprCTypes", () => {
   expect(() => value.scalar("x", "string")).toThrow(/no C type/)
 })
 
-// types c-new computes as
+// types the c backend computes as
 test("unboxedTypes", () => {
   let typeOf = (type, ps = []) => unboxedType({ type, props: ps })
   expect(typeOf(types.u32)).toBe("u32")

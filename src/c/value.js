@@ -1,4 +1,4 @@
-// Value representations for the c-new backend (src/c-codegen.js).
+// Value representations for the c backend (src/c/codegen.js).
 //
 // A value describes *where a C expression lives and how to read it*, not a
 // runtime object: everything here is compile-time metadata. Expression
@@ -16,7 +16,7 @@
 //                 ({ type, props }), or undefined
 //   deps          the C names expr reads, as a Set: loop bindings, gen<i>,
 //                 tmp<i>, proj<id>, and HEAP for anything read through a tmp
-//                 or projection. The CSE in c-codegen.js drops a shared value
+//                 or projection. The CSE in c/codegen.js drops a shared value
 //                 when one of them may have changed. A value computed from
 //                 others reads what they read: unionDeps.
 //   unshared      true if the expression must be evaluated at each use: it
@@ -40,7 +40,7 @@
 //
 //   scalar   expr is a C number or bool of the Rhyme primitive type `type`
 //            (u8 .. u64, i8 .. i64, f32, f64, boolean; C types in
-//            cnew/types.js). Has no spare state for missing, so it carries
+//            c/types.js). Has no spare state for missing, so it carries
 //            `present`: a C condition, true when the value is there, or
 //            null when it always is (maybeMissing is then false). A
 //            comparison is a boolean scalar `true` whose presence is the
@@ -55,7 +55,7 @@
 //   tab      expr is an rh_tab* (runtime/rhyme_rt.h, typed tables): a level
 //            of a result table, `tab` = { tmp, level } -- which table, and
 //            how many keys lead to this level -- for the key and value types
-//            (the tmp's storage plan, cnew/storage.js). Missing is NULL (a
+//            (the tmp's storage plan, c/storage.js). Missing is NULL (a
 //            child table a get did not find). Boxed code sees it through
 //            rh_tabv.
 //
@@ -64,12 +64,12 @@
 // skip the test for a value that is not maybeMissing.
 //
 // guard, presentOf and asBoxed may repeat expr (and present) in the text
-// they build. c-codegen.js binds every step to a local, so the values they
+// they build. c/codegen.js binds every step to a local, so the values they
 // see are names or constants.
 //
-// Which representation an IR node gets is decided from its type (cnew/
+// Which representation an IR node gets is decided from its type (c/
 // types.js, unboxedType) and where the value comes from; the storage of tmps is
-// planned in cnew/storage.js.
+// planned in c/storage.js.
 
 const { cTypeOf, boxClass } = require("./types")
 const { cStr } = require("./utils")
@@ -112,7 +112,7 @@ let unionDeps = xs => {
 }
 
 let unknownRepr = x => {
-  throw new Error("c-new: unknown value representation " + JSON.stringify(x))
+  throw new Error("c backend: unknown value representation " + JSON.stringify(x))
 }
 
 // The C type to declare a local holding the value as: decided by the
@@ -173,7 +173,7 @@ let cConst = k => {
   }
   if (k instanceof Array && k.length == 0) return "rh_arrv(rh_arr_new())"
   if (typeof k == "object" && Object.keys(k).length == 0) return "rh_mapv(rh_map_new())"
-  throw new Error("c-new: unsupported constant " + JSON.stringify(k))
+  throw new Error("c backend: unsupported constant " + JSON.stringify(k))
 }
 
 // rh_val text for a present scalar of Rhyme type `type`, by its boxClass:

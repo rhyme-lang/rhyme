@@ -1,23 +1,23 @@
 // Rhyme types, as the type checker (src/typing.js) annotates the IR, mapped
-// to what the c-new backend computes them as.
+// to what the c backend computes them as.
 //
-// Where a value has a concrete type, c-new computes in its C type with C's
+// Where a value has a concrete type, the c backend computes in its C type with C's
 // own operators, as the c-old backend does: a u32 is a uint32_t, and
 // overflow is not handled for now. An accumulator is 64-bit (typing's
 // widenAccumulator). JS semantics -- the boxed runtime -- remain for values
 // whose type is unknown or mixed. Away from overflow the two agree.
 //
-// Vocabulary, here and in c-codegen.js:
+// Vocabulary, here and in c/codegen.js:
 //
 //   type     a Rhyme type, as typing's type sym: "u32", "string", "object"
 //   C type   the C type name a value is declared as: "uint32_t", "rh_str".
 //            cTypeOf(type) for a scalar's type; cDeclType(value) in
-//            cnew/value.js for a value, which depends on its representation
+//            c/value.js for a value, which depends on its representation
 //            too -- an "object" is a yyjson_val* from the input, an rh_val
 //            otherwise.
 //
 // unboxedType(schema) projects a { type, props } annotation onto the few
-// types c-new represents unboxed:
+// types the c backend represents unboxed:
 //
 //   "u8" .. "u64", "i8" .. "i64", "f32", "f64"   a primitive number type --
 //                         a numeric union or key resolves to one
@@ -43,7 +43,7 @@ const cTypes = {
 }
 
 let cTypeOf = type => {
-  if (!(type in cTypes)) throw new Error("c-new: no C type for " + type)
+  if (!(type in cTypes)) throw new Error("c backend: no C type for " + type)
   return cTypes[type]
 }
 

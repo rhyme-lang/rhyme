@@ -199,7 +199,7 @@ static inline rh_val rh_jsonv(yyjson_val *j) {
   return v;
 }
 
-// Boxing of typed values (the unboxed representations of src/cnew/value.js).
+// Boxing of typed values (the unboxed representations of src/c/value.js).
 // A u64 above INT64_MAX does not fit the i64 tag and becomes a double, as in
 // rh_pure_convert_u64.
 static inline rh_val rh_u64v(uint64_t u) {
@@ -1043,7 +1043,7 @@ static inline void rh_map_set(rh_map *m, rh_val key, rh_val v) { rh_map_set_k(m,
 
 // ----- typed tables -----
 //
-// The unboxed form of a keyed tmp (src/cnew/storage.js): one table per key
+// The unboxed form of a keyed tmp (src/c/storage.js): one table per key
 // level, holding keys of one C type -- int64_t or rh_str -- and values of one
 // C type, or a child table for the next level; or, for a record, one value
 // column per field, each of its own C type. Columns rather than entries:
@@ -1074,7 +1074,7 @@ static inline void rh_map_set(rh_map *m, rh_val key, rh_val v) { rh_map_set_k(m,
 // any other name as a string); anything that would modify it -- rh_slot,
 // rh_update_init -- works on an rh_map copy, as for borrowed input objects.
 
-// the value types a table can hold (src/cnew/types.js: cTypes)
+// the value types a table can hold (src/c/types.js: cTypes)
 enum {
   RH_TV_BOOL, RH_TV_U8, RH_TV_U16, RH_TV_U32, RH_TV_U64,
   RH_TV_I8, RH_TV_I16, RH_TV_I32, RH_TV_I64, RH_TV_F32, RH_TV_F64,
@@ -1901,11 +1901,11 @@ static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
   return cur;
 }
 
-// ----- typed access: the unboxed representations of src/cnew/value.js -----
+// ----- typed access: the unboxed representations of src/c/value.js -----
 //
-// Where the schema gives a value a concrete type, c-new reads input JSON as
-// yyjson_val* and C scalars directly, and computes with C's operators in the
-// C types, as the old "c" backend does.
+// Where the schema gives a value a concrete type, the c backend reads input
+// JSON as yyjson_val* and C scalars directly, and computes with C's operators
+// in the C types, as the c-old backend does.
 //
 // The schema is a contract: a typed read of a value that does not have its
 // type aborts (rh_schema_fail). Missing values are not violations where the

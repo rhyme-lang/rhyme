@@ -128,7 +128,7 @@ ops.stateful["any?"] = true
 
 let backends = exports.backends = {
   "js":    true,
-  "c-new": true, // src/c-codegen.js + src/cnew, on runtime/rhyme_rt.h
+  "c":     true, // src/c, on runtime/rhyme_rt.h
   "c-old": true, // src/c-old, the original C backend, on runtime/rhyme.h
   "cuda":  true, // src/c-old as well
   "cpp":   true,

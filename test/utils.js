@@ -7,7 +7,7 @@
 //   c1_opt  the IR-based optimized codegen (new-codegen.js)
 //   c2      simple-eval, the canonical pipeline behind api.compile
 //   c2_opt  simple-eval with optLoopgen: true (opt-loopgen instead of emitLoops)
-//   c2_c    simple-eval with backend: "c-new", with and without optLoopgen
+//   c2_c    simple-eval with backend: "c", with and without optLoopgen
 //           (compileC2CrossCheckC only; async)
 //
 // new-codegen.js is only exercised through c1_opt; the C2 crosschecks use
@@ -133,7 +133,7 @@ exports.compileC2CrossCheck = (query, opts = {}) => {
   return wrapper
 }
 
-// c2 against the c-new backend, under both emitLoops and opt-loopgen; returns
+// c2 against the c backend, under both emitLoops and opt-loopgen; returns
 // c2's result. Async: the C pipelines compile and run a binary, so callers
 // await the wrapper.
 
@@ -145,8 +145,8 @@ let parseCOutput = out => {
 exports.compileC2CrossCheckC = (query, opts = {}) => {
   query = ast.unwrap(query)
   let c2 = simpleEval.compile(query, opts)
-  let c2_c = simpleEval.compile(query, { ...opts, backend: "c-new", optLoopgen: false, outDir: "out" })
-  let c2_c_opt = simpleEval.compile(query, { ...opts, backend: "c-new", optLoopgen: true, outDir: "out" })
+  let c2_c = simpleEval.compile(query, { ...opts, backend: "c", optLoopgen: false, outDir: "out" })
+  let c2_c_opt = simpleEval.compile(query, { ...opts, backend: "c", optLoopgen: true, outDir: "out" })
   // a failed compile is reported when the wrapper awaits it, not as an
   // unhandled rejection in between
   c2_c.catch(() => {})

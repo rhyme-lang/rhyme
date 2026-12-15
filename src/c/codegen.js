@@ -6,20 +6,20 @@
 // the other C backends through c-utils/build.js.
 //
 // Input: the statement list produced by opt-loopgen (scheduleC2, the default
-// for c-new) or simple-loopgen (emitLoops, optLoopgen: false) -- the same
+// here) or simple-loopgen (emitLoops, optLoopgen: false) -- the same
 // list emitStmListLowLevel in simple-codegen.js turns into JavaScript. This
 // file is its C counterpart and follows it statement by statement; the JS
 // emitter is the reference.
 //
 // Values are typed where the type checker gives them a concrete type, and
-// boxed otherwise (see "typed values" below, and cnew/value.js): a number
+// boxed otherwise (see "typed values" below, and c/value.js): a number
 // field of the input is read as a C number and computed with in its C type,
 // a comparison is a C condition, a loop over input JSON walks yyjson with
 // typed keys. Where the type is unknown or mixed -- always, without a schema
 // -- a value is an rh_val and every operation a call into rhyme_rt.h, with
 // JS semantics. Values cross between the two at asBoxed and asType.
 //
-// tmps live where the storage plan of cnew/storage.js puts them: a scalar
+// tmps live where the storage plan of c/storage.js puts them: a scalar
 // tmp (no free vars, a typed reducer) is a C local, a keyed one -- or a
 // result object holding one -- a typed table, rh_tab
 // (see "scalar and table tmps"); the rest are still boxed, rh_vals walked
@@ -28,15 +28,15 @@
 // subexpressions" below), and each input file is parsed once.
 //
 // Generic C syntax builders are in c-utils/c-emitter.js (shared with the c-old
-// backend), c-new's naming and literals (symbols, string literals, key
-// arrays, indentation) in cnew/utils.js, value representations in
-// cnew/value.js, the kinds of types in cnew/types.js.
+// backend), this backend's naming and literals (symbols, string literals, key
+// arrays, indentation) in c/utils.js, value representations in
+// c/value.js, the kinds of types in c/types.js.
 //
 // The file is in five parts:
 //
 //   state           the c2 IR the statements refer to (filters, assignments)
 //   typed values    representations chosen from types, conversions
-//   expressions     emitExpr: IR expression -> value (cnew/value.js)
+//   expressions     emitExpr: IR expression -> value (c/value.js)
 //   statements      emitStmList: loopgen statement -> C lines
 //   program         emitCodeLowLevelC (assembly), buildBinary (compile + run)
 //
@@ -54,16 +54,16 @@
 //   input, loadJSON     yyjson_val *inp_j / in<k>_j and rh_val inp / in<k>,
 //                       parsed once at the top of main()
 
-const build = require("./c-utils/build")
-const { pretty } = require("./prettyprint")
-const { REPR, value, unionDeps, asBoxed, cDeclType, presentOf, cConst } = require("./cnew/value")
-const { cTypes, cTypeOf, isNumberType, isIntegerType, boxClass, unboxedType, mayBeMissing } = require("./cnew/types")
-const { planStorage } = require("./cnew/storage")
-const { reducerOf, startValue } = require("./cnew/reducers")
+const build = require("../c-utils/build")
+const { pretty } = require("../prettyprint")
+const { REPR, value, unionDeps, asBoxed, cDeclType, presentOf, cConst } = require("./value")
+const { cTypes, cTypeOf, isNumberType, isIntegerType, boxClass, unboxedType, mayBeMissing } = require("./types")
+const { planStorage } = require("./storage")
+const { reducerOf, startValue } = require("./reducers")
 // helpers shared with the js emitter
-const { initRequired, isFresh, updateKeys, keyNumVar } = require("./simple-codegen")
-const { c } = require("./c-utils/c-emitter")
-const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
+const { initRequired, isFresh, updateKeys, keyNumVar } = require("../simple-codegen")
+const { c } = require("../c-utils/c-emitter")
+const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./utils")
 
 
 // ----- state -----
@@ -72,7 +72,7 @@ let settings
 let filters
 let assignments
 
-let storage // the storage plan of cnew/storage.js, per tmp
+let storage // the storage plan of c/storage.js, per tmp
 let usesInput // set by emitInput: main() then parses inp from argv[1]
 let inputFiles // loadJSON path -> its local in main(), loaded once at the top
 
@@ -88,7 +88,7 @@ let setState = ir => {
 // Unimplemented constructs fail at compile time with the offending term,
 // rather than producing C that fails in the C compiler or, worse, runs.
 let todo = (what, q) => {
-  throw new Error("c-new: not implemented: " + what + (q ? " -- " + pretty(q) : ""))
+  throw new Error("c backend: not implemented: " + what + (q ? " -- " + pretty(q) : ""))
 }
 
 
@@ -120,7 +120,7 @@ let declareLocal = (buf, x, init) => c.declareVar(buf)(cDeclType(x), x.expr, ini
 
 // A scope mirrors emitStmListLowLevel's, with the C side of each binding:
 //   buf    the line buffer being written
-//   vars   Rhyme var -> the value it is bound to (cnew/value.js)
+//   vars   Rhyme var -> the value it is bound to (c/value.js)
 //   gens   filter index -> the value of gen<i>, for filters in scope
 //   cse    the shared-subexpression table of the current C block (below)
 //   ctx    the per-program counter for new names
@@ -145,7 +145,7 @@ let childScope = scope => ({
 // tables of the blocks around it, and reads that local instead. The key is the
 // C text itself: the operands are leaves, so it is short, and it identifies
 // equal steps whatever IR nodes they came from (a genref's fallback, a soft
-// get, a filter's generator). settings.cnewCSE = false turns the reuse off, not
+// get, a filter's generator). settings.cCSE = false turns the reuse off, not
 // the locals.
 //
 // Nothing moves: a step is computed where it is emitted, so conditional
@@ -172,7 +172,7 @@ let childScope = scope => ({
 //
 // Not shared: values that may be a new object made by this evaluation ({}
 // and [] constants, mkset, record, flatten, singleton) or computed from one
-// -- the `unshared` flag of cnew/value.js. Each use gets a local of its own:
+// -- the `unshared` flag of c/value.js. Each use gets a local of its own:
 // two uses must get two objects, since either may be stored and mutated.
 
 const HEAP = "$heap"
@@ -194,7 +194,7 @@ let kill = (scope, name) => {
     for (let [k, v] of l.entries) if (v.deps.has(name)) l.entries.delete(k)
 }
 
-let cseOn = () => settings.cnewCSE !== false
+let cseOn = () => settings.cCSE !== false
 
 // The key of a value in the table: its C text, with the representation and
 // presence it is read with.
@@ -272,8 +272,8 @@ let killWrites = (scope, stms) => { for (let d of stms.flatMap(killsOf)) kill(sc
 // ----- typed values -----
 //
 // Where the type checker gives a value a concrete type, it is read and
-// computed as that type (cnew/types.js unboxedType; representations in
-// cnew/value.js):
+// computed as that type (c/types.js unboxedType; representations in
+// c/value.js):
 //
 //   number, boolean    scalar: a C value of its C type, plus a presence
 //                      condition if it may be missing
@@ -287,11 +287,11 @@ let killWrites = (scope, stms) => { for (let d of stms.flatMap(killsOf)) kill(sc
 //
 // An operation is typed when its arguments convert to its type (asType);
 // otherwise it is the boxed rh_pure_<op>, with JS semantics, as without a
-// schema. settings.cnewUnbox = false keeps every value boxed.
+// schema. settings.cUnbox = false keeps every value boxed.
 
-let unboxOn = () => settings.cnewUnbox !== false
+let unboxOn = () => settings.cUnbox !== false
 
-// the Rhyme type an IR node's value is computed as (cnew/types.js
+// the Rhyme type an IR node's value is computed as (c/types.js
 // unboxedType), or null: boxed
 let unboxedTypeOf = q => unboxOn() ? unboxedType(q.schema) : null
 
@@ -540,7 +540,7 @@ let typedPure = (q, xs, scope) => {
 
 // ----- expressions -----
 //
-// emitExpr(q, scope) returns a value (cnew/value.js), annotated with
+// emitExpr(q, scope) returns a value (c/value.js), annotated with
 // q.schema: typed where the type allows (see typed values), boxed otherwise.
 // It is always a leaf: each emitter below returns its step, and emitExpr
 // binds it (see locals and common subexpressions). emitBoxed(q, scope) is the
@@ -564,7 +564,7 @@ let cNumLit = (n, t) => {
 }
 
 // A constant: typed if its type is (a number, boolean or string, rendered
-// where it is used: see `constant` in cnew/value.js); {} and [] make a new
+// where it is used: see `constant` in c/value.js); {} and [] make a new
 // object at each evaluation.
 let emitConst = (q, scope) => {
   let type = unboxedTypeOf(q)
@@ -586,7 +586,7 @@ let emitConst = (q, scope) => {
 // var: the value the enclosing loop bound it to (see emitFor)
 let emitVarName = (s, scope) => {
   if (isDeepVarStr(s)) todo("deep var " + s)
-  if (!(s in scope.vars)) throw new Error("c-new: variable " + s + " is not bound here")
+  if (!(s in scope.vars)) throw new Error("c backend: variable " + s + " is not bound here")
   return scope.vars[s]
 }
 
@@ -608,7 +608,7 @@ let emitDomref = (q, scope) => {
 let emitRef = (q, scope) => {
   if (isScalarTmp(q.op)) return scalarTmpValue(q.op)
   if (isTabTmp(q.op)) return tabTmpValue(q.op, scope)
-  if (storage[q.op].storage == "stored") throw new Error("c-new: internal: read of tmp" + q.op + ", stored in tmp" + storage[q.op].tmp)
+  if (storage[q.op].storage == "stored") throw new Error("c backend: internal: read of tmp" + q.op + ", stored in tmp" + storage[q.op].tmp)
   let e = root(tmpSym(q.op), [HEAP])
   for (let v of assignments[q.op].fre)
     e = boxedCall(scope, "rh_get", [e, emitVarName(v, scope)])
@@ -663,13 +663,13 @@ let unsharedPureOps = { flatten: true, singleton: true }
 // count first. apply (udfs) is rejected: the callee is a JS closure.
 let emitPure = (q, scope) => {
   if (q.op == "apply")
-    throw new Error("c-new: user-defined functions are not supported -- " + pretty(q))
+    throw new Error("c backend: user-defined functions are not supported -- " + pretty(q))
   let arity = pureOps[q.op]
   if (arity === undefined) todo("pure op " + q.op, q)
   let xs = q.arg.map(x => emitExpr(x, scope))
   let f = "rh_pure_" + q.op
   if (arity != -1 && xs.length != arity)
-    throw new Error(`c-new: ${q.op} expects ${arity} arguments -- ` + pretty(q))
+    throw new Error(`c backend: ${q.op} expects ${arity} arguments -- ` + pretty(q))
   if (unsharedPureOps[q.op]) return unsharedCall(f, arity == -1 ? [xs.length] : [], xs)
   let typed = typedPure(q, xs, scope)
   return typed ?? value.boxed(c.call(f, ...xs.map(x => asBoxed(x).expr)), { deps: unionDeps(xs) })
@@ -749,9 +749,9 @@ let emitExpr1 = (q, scope) => {
     case "hint": return value.boxed(cConst({}), { unshared: true })
     case "record": return emitRecord(q, scope)
     case "stateful": case "prefix": case "update":
-      throw new Error("c-new: unexpected nested assignment " + pretty(q))
+      throw new Error("c backend: unexpected nested assignment " + pretty(q))
     default:
-      throw new Error("c-new: unknown expression " + pretty(q))
+      throw new Error("c backend: unknown expression " + pretty(q))
   }
 }
 
@@ -777,7 +777,7 @@ let boxedInitValue = (q, scope) => {
     let e0 = emitBoxed(q.arg[0], scope).expr
     return value.boxed(q.mode == "inplace" || isFresh(q.arg[0]) ? e0 : c.call("rh_update_init", e0))
   }
-  throw new Error("c-new: unexpected init " + pretty(q))
+  throw new Error("c backend: unexpected init " + pretty(q))
 }
 
 // The new value of a boxed tmp slot given its current value `cur`, C text of
@@ -791,13 +791,13 @@ let boxedUpdateValue = (q, cur, scope) => {
     return value.boxed(c.call(`rh_stateful_${q.op}`, cur, emitBoxed(q.arg[0], scope).expr))
   }
   if (q.key == "prefix") return todo("prefix", q)
-  throw new Error("c-new: unexpected update " + pretty(q))
+  throw new Error("c backend: unexpected update " + pretty(q))
 }
 
 
 // ----- scalar and table tmps -----
 //
-// A tmp the storage plan (cnew/storage.js) unboxes holds its state in C
+// A tmp the storage plan (c/storage.js) unboxes holds its state in C
 // types, updated by an inline reducer:
 //
 //   scalar   (no free vars) a C local of its value's type
@@ -895,7 +895,7 @@ let emitReducer = (q, t, x, buf, cell) => {
       case "last": case "single":
         return { stmts: [c.assign(lv, x.expr), ...mark] }
     }
-    throw new Error("c-new: internal: no reducer " + q.op)
+    throw new Error("c backend: internal: no reducer " + q.op)
   }
   let emitStmts = stmts => buf => stmts.forEach(st => c.stmt(buf)(st))
 
@@ -916,7 +916,7 @@ let reducerArg = (q, t, scope) => {
   let x = emitExpr(q.arg[0], scope)
   if (reducerOf(q.op).presence) return x
   let y = t == "string" ? asStr(scope, x) : asScalar(scope, x, t)
-  if (!y) throw new Error("c-new: internal: reducer argument does not convert to " + t + " -- " + pretty(q))
+  if (!y) throw new Error("c backend: internal: reducer argument does not convert to " + t + " -- " + pretty(q))
   return y
 }
 
@@ -986,7 +986,7 @@ let declareTabTmp = (statics, buf, i) => {
 // their types)
 let tabKeys = (scope, i, vars) => vars.map((v, level) => {
   let k = asTabKey(scope, emitVarName(v, scope), levelKeyType(i, level), true)
-  if (!k) throw new Error("c-new: internal: key " + v + " is not a " + levelKeyType(i, level))
+  if (!k) throw new Error("c backend: internal: key " + v + " is not a " + levelKeyType(i, level))
   return k
 })
 
@@ -1065,7 +1065,7 @@ let tabCol = (i, q) => {
   let fields = storage[i].fields
   if (!fields) return { k: 0, t: storage[i].value }
   let k = fields.findIndex(f => f.name === q.dest?.field)
-  if (k < 0) throw new Error("c-new: internal: tmp" + i + " has no field " + q.dest?.field + " -- " + pretty(q))
+  if (k < 0) throw new Error("c backend: internal: tmp" + i + " has no field " + q.dest?.field + " -- " + pretty(q))
   return { k, t: fields[k].type }
 }
 
@@ -1094,7 +1094,7 @@ let emitTabInit = (stm, scope) => {
     tabChild(scope, i, path, tab, pos, deps)
     return
   }
-  if (q.key != "stateful") throw new Error("c-new: internal: table value is not a reducer -- " + pretty(q))
+  if (q.key != "stateful") throw new Error("c backend: internal: table value is not a reducer -- " + pretty(q))
   // put already in this block: the entry, and its start, are there
   if (created == "false") return
   let fields = storage[i].fields
@@ -1114,7 +1114,7 @@ let emitTabUpdate = (stm, scope) => {
   let [lhs, q] = stm.arg
   let i = lhs.op
   if (q.key != "stateful" || q.fre.length != storage[i].keys.length)
-    throw new Error("c-new: internal: unexpected table update -- " + pretty(q))
+    throw new Error("c backend: internal: unexpected table update -- " + pretty(q))
   let col = tabCol(i, q)
   let t = col.t
   let x = reducerArg(q, t, scope)
@@ -1134,7 +1134,7 @@ let emitTabUpdate = (stm, scope) => {
 
 // --- reading tables ---
 //
-// A table read is a `tab` value (cnew/value.js): an rh_tab* and which level
+// A table read is a `tab` value (c/value.js): an rh_tab* and which level
 // of which table it is. Reading tmp<i> gives its level 0; a get on a level
 // with a key (tabGet) finds the key, giving the child level or, at the last
 // level, the value; a loop over a level walks its positions (emitFor).
@@ -1227,7 +1227,7 @@ let tabTmpValue = (i, scope) => {
   let x = value.tab(s, { tmp: i, level: 0, path: [], pathDeps: new Set() }, { deps: new Set([s, HEAP]), maybeMissing: false })
   for (let v of assignments[i].fre) {
     x = tabGet(scope, x, emitVarName(v, scope), true)
-    if (!x) throw new Error("c-new: internal: key " + v + " of tmp" + i + " does not convert")
+    if (!x) throw new Error("c backend: internal: key " + v + " of tmp" + i + " does not convert")
   }
   return x
 }
@@ -1639,7 +1639,7 @@ let emitStmList = (stms, scope) => {
       // emitted by neither loopgen today; listed so they fail loudly
       case "let": case "raw":
       default:
-        throw new Error("c-new: unknown statement " + stm.key)
+        throw new Error("c backend: unknown statement " + stm.key)
     }
   }
 }
@@ -1708,7 +1708,7 @@ let outFileName = (code, settings) => {
 let buildBinary = (code, settings = {}, explain = {}) => {
   const fs = require('fs').promises
   const path = require('path')
-  const paths = require('./c-utils/paths')
+  const paths = require('../c-utils/paths')
 
   let buildSettings = {
     compiler: settings.compiler || "clang",

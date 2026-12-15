@@ -7,7 +7,7 @@ const fs = require("fs")
 const path = require("path")
 const build = require("../../src/c-utils/build")
 
-let outDir = path.join(__dirname, "../../out/cnew-table")
+let outDir = path.join(__dirname, "../../out/c-table")
 
 // compile and run a C main body; returns its output lines
 let runC = async (name, body, decls = "") => {
@@ -333,7 +333,7 @@ let parseOut = s => (s = s.trim()) == "undefined" ? undefined : JSON.parse(s)
 // q agrees with js on inp, and its C contains each of `has`
 let check = async (q, has = [], inp = input, settings = {}) => {
   let js = compile(rh([q]), { schema, ...settings })
-  let f = await compile(rh([q]), { schema, ...settings, backend: "c-new", outDir })
+  let f = await compile(rh([q]), { schema, ...settings, backend: "c", outDir })
   let want = js(inp)
   expect(parseOut(await f(inp))).toEqual(want === undefined ? undefined : JSON.parse(JSON.stringify(want)))
   for (let t of has) expect(f.explain.code).toContain(t)
@@ -495,7 +495,7 @@ test("genSharedPositions", async () => {
   // init and update in one block: one put
   let q = "{ data.*A.key: sum(data.*A.value) }"
   expect(count(await check(q, [], input, fused), /rh_tab_put_s\(/g)).toBe(1)
-  expect(count(await check(q, [], input, { ...fused, cnewCSE: false }), /rh_tab_put_s\(/g)).toBe(2)
+  expect(count(await check(q, [], input, { ...fused, cCSE: false }), /rh_tab_put_s\(/g)).toBe(2)
   // a level's child table too: the update reuses the init's chain
   let nested = "{ data.*A.key: { data.*A.cat: count(data.*A.value) } }"
   let code = await check(nested, [], input, fused)

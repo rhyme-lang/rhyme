@@ -1,4 +1,4 @@
-// Untyped (boxed) values in the c-new backend: queries without a schema, run
+// Untyped (boxed) values in the c backend: queries without a schema, run
 // as C, and compared with the js backend. Boxed values follow JS semantics
 // (rhyme_rt.h); the cross-check runs the whole test corpus this way, and
 // these cover what the corpus does not reach: operators on values of mixed
@@ -12,7 +12,7 @@ const { rh } = require("../../src/parser")
 const { compile } = require("../../src/simple-eval")
 const { types, typing } = require("../../src/typing")
 
-let outDir = path.join(__dirname, "../../out/cnew-boxed")
+let outDir = path.join(__dirname, "../../out/c-boxed")
 
 // each test compiles and runs several C programs
 jest.setTimeout(60000)
@@ -30,7 +30,7 @@ let cst = v => ({ rhyme_ast: { xxkey: "const", xxop: v } })
 let check = async (q, inp, has = [], settings = {}) => {
   if (typeof q == "string") q = rh([q])
   let js = compile(q, settings)
-  let f = await compile(q, { ...settings, backend: "c-new", outDir })
+  let f = await compile(q, { ...settings, backend: "c", outDir })
   expect(parseOut(await f(inp))).toEqual(viaJSON(js(inp)))
   for (let t of has) expect(f.explain.code).toContain(t)
   return f.explain.code

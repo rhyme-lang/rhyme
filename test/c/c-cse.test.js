@@ -1,4 +1,4 @@
-// Common subexpressions in the c-new emitter (src/c-codegen.js).
+// Common subexpressions in the c backend's emitter (src/c/codegen.js).
 //
 // These drive emitCodeLowLevelC directly with hand-built loopgen statements,
 // so they check the generated C text only -- nothing is compiled. The
@@ -6,7 +6,7 @@
 // loopgen reads a tmp only after the nest that writes it, but the emitter must
 // not depend on that.
 
-const { emitCodeLowLevelC } = require('../../src/c-codegen')
+const { emitCodeLowLevelC } = require('../../src/c/codegen')
 const { setEmitPseudoState } = require('../../src/prettyprint')
 
 // IR builders, in the shapes loopgen produces
@@ -41,11 +41,11 @@ test("getSharedPerBlock", () => {
   // data is read once, at the top; data[K] is the loop's gen0
   expect(count(code, `rh_get(inp, rh_strv("data", 4))`)).toBe(1)
   expect(count(code, `rh_get(gen0, rh_strv("value", 5))`)).toBe(1)
-  // cnewCSE: false: one read per use
+  // cCSE: false: one read per use
   let off = emit([loop("K", 0, data, [
     update(1, sum(x, ["K"])),
     update(2, sum(x, ["K"])),
-  ])], { cnewCSE: false })
+  ])], { cCSE: false })
   expect(count(off, `rh_strv("value", 5)`)).toBe(2)
 })
 
@@ -145,7 +145,7 @@ test("siblingIfsShareGen", () => {
   expect(count(code, ", K);")).toBe(1)
   expect(count(code, "if (!rh_is_undef(e3))")).toBe(2)
   // with cse off each if gets its own, and the body reads its own too
-  let off = emit([loop("K", 0, data, [body(), body()])], { cnewCSE: false })
+  let off = emit([loop("K", 0, data, [body(), body()])], { cCSE: false })
   expect(count(off, ", K);")).toBe(4)
   expect(off).toContain("rh_stateful_sum(*p")
 })

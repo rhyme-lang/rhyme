@@ -1,5 +1,5 @@
-// The reducers (stateful ops) of the c-new backend, and what the storage
-// plan (cnew/storage.js) and the codegen (c-codegen.js) need to know of each.
+// The reducers (stateful ops) of the c backend, and what the storage
+// plan (c/storage.js) and the codegen (c/codegen.js) need to know of each.
 // A reducer listed here has rh_stateful_<op> and, where it starts from a
 // value, rh_stateful_<op>_init in runtime/rhyme_rt.h, so it works boxed.
 //
@@ -12,7 +12,7 @@
 //             that starts from one (simple-codegen's initRequired); one that
 //             does not starts missing and takes its first value as it is
 //
-// How each one steps is c-codegen.js's emitReducer.
+// How each one steps is c/codegen.js's emitReducer.
 
 // the limits of each number type: the start values of max and min
 const typeMin = {
@@ -46,7 +46,7 @@ let reducerOf = op => Object.hasOwn(reducers, op) ? reducers[op] : undefined
 // the start value of reducer op in the state's type t
 let startValue = (op, t) => {
   let s = reducerOf(op)?.start?.(t)
-  if (s === undefined) throw new Error("c-new: internal: no start value for " + op)
+  if (s === undefined) throw new Error("c backend: internal: no start value for " + op)
   return s
 }
 

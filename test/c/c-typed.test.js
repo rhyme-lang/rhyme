@@ -1,6 +1,6 @@
-// Typed values in the c-new backend (src/c-codegen.js, "typed values"):
+// Typed values in the c backend (src/c/codegen.js, "typed values"):
 // queries compiled with a schema, run as C, and compared with the js backend
-// compiled with the same schema. Typed c-new computes with C's operators and
+// compiled with the same schema. Typed, the c backend computes with C's operators and
 // does not handle overflow (as the c-old backend), so the inputs stay clear
 // of it.
 //
@@ -15,7 +15,7 @@ const { rh } = require("../../src/parser")
 const { compile } = require("../../src/simple-eval")
 const { typing } = require("../../src/typing")
 
-let outDir = path.join(__dirname, "../../out/cnew-typed")
+let outDir = path.join(__dirname, "../../out/c-typed")
 
 // each test compiles and runs several C programs, slow when other test
 // files are compiling C at the same time
@@ -38,13 +38,13 @@ let input = {
 let parseOut = s => (s = s.trim()) == "undefined" ? undefined : JSON.parse(s)
 let viaJSON = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v, (k, x) => typeof x == "bigint" ? Number(x) : x))
 
-// compile q (query text, or a query) with c-new and with js; return both
+// compile q (query text, or a query) with the c backend and with js; return both
 // results and the C
 let both = async (q, inp = input, sch = schema) => {
   if (typeof q == "string") q = rh([q])
   let settings = { schema: sch }
   let js = compile(q, settings)
-  let f = await compile(q, { ...settings, backend: "c-new", outDir })
+  let f = await compile(q, { ...settings, backend: "c", outDir })
   return { want: viaJSON(js(inp)), got: parseOut(await f(inp)), code: f.explain.code }
 }
 
@@ -96,7 +96,7 @@ test("typedFloatOps", async () => {
 
 // u64, i64, i8, f32 and boolean fields
 test("typedWideAndNarrowTypes", async () => {
-  // (inputs clear of overflow: typed c-new computes in the operation's type)
+  // (inputs clear of overflow: the typed c backend computes in the operation's type)
   let sch = typing.parseType`{ data: {*u32: {big: u64, w: i64, t: i8, x: f32, ok: boolean}} }`
   let inp = { data: [
     { big: 9007199254740000, w: -5, t: -50, x: 1.5, ok: true },
@@ -209,13 +209,13 @@ test("scalarMinMaxEmpty", async () => {
   expect(got).toBe(null)
 })
 
-// without a schema, or with cnewUnbox: false, values stay boxed
+// without a schema, or with cUnbox: false, values stay boxed
 test("untypedStaysBoxed", async () => {
   let js = compile(rh`data.*A.value + 1`)
-  let f = await compile(rh`data.*A.value + 1`, { backend: "c-new", outDir })
+  let f = await compile(rh`data.*A.value + 1`, { backend: "c", outDir })
   expect(f.explain.code).toContain("rh_pure_plus")
   expect(parseOut(await f(input))).toEqual(js(input))
-  let off = await compile(rh`data.*A.value + 1`, { schema, cnewUnbox: false, backend: "c-new", outDir })
+  let off = await compile(rh`data.*A.value + 1`, { schema, cUnbox: false, backend: "c", outDir })
   expect(off.explain.code).not.toContain("rh_jit")
   expect(off.explain.code).not.toContain("uint32_t")
 })
@@ -223,7 +223,7 @@ test("untypedStaysBoxed", async () => {
 // input that does not match the schema aborts
 test("schemaViolationAborts", async () => {
   let run = async (q, inp) => {
-    let f = await compile(rh([q]), { schema, backend: "c-new", outDir })
+    let f = await compile(rh([q]), { schema, backend: "c", outDir })
     return new Promise(resolve => cp.execFile(f.explain.binary, [JSON.stringify(inp)],
       (err, stdout, stderr) => resolve({ code: err?.code ?? 0, stderr })))
   }
@@ -240,7 +240,7 @@ test("schemaViolationAborts", async () => {
   r = await run("data.*A.value * 2", { ...input, data: [{ ...input.data[0], value: "x" }] })
   expect(r.stderr).toMatch(/expected u32, got string/)
   // an integer-keyed object with a name that is not a number
-  let f = await compile(rh`data.*A.value`, { schema, backend: "c-new", outDir })
+  let f = await compile(rh`data.*A.value`, { schema, backend: "c", outDir })
   r = await new Promise(resolve => cp.execFile(f.explain.binary, [JSON.stringify({ ...input, data: { x: input.data[0] } })],
     (err, stdout, stderr) => resolve({ code: err?.code ?? 0, stderr })))
   expect(r.code).toBe(1)

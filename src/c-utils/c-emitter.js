@@ -1,5 +1,5 @@
 // Generic C syntax builders, shared by the C backends: the schema-directed
-// "c-old" backend (c-old/) and the "c-new" backend (c-codegen.js, cnew/).
+// "c-old" backend (c-old/) and the "c" backend (c/).
 //
 // Pure string functions that know C syntax and nothing else: expressions
 // return text, statement builders take a line buffer and push to it --

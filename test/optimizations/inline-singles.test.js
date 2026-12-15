@@ -80,7 +80,7 @@ test("inlineSinglesSetting", () => {
   expect(singles(compile(q, { inlineSingles: false })).length).toBe(1);
 });
 
-// c-new agrees with js, and keeps no single
+// the c backend agrees with js, and keeps no single
 test("inlineSinglesCNew", async () => {
   const path = require("path");
   let outDir = path.join(__dirname, "../../out/inline-singles");
@@ -88,7 +88,7 @@ test("inlineSinglesCNew", async () => {
     "[{ k: data.*A.key, o: data.*A.opt }]",
     "[{ k: data.*A.key, n: { v: data.*A.value } }]",
   ]) {
-    let f = await compile(rh([q]), { backend: "c-new", outDir });
+    let f = await compile(rh([q]), { backend: "c", outDir });
     expect(f.explain.code).not.toContain("rh_stateful_single");
     expect(JSON.parse(await f({ data }))).toEqual(compile(rh([q]))({ data }));
   }

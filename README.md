@@ -145,18 +145,22 @@ code that is compiled and run against the input data.
 
 **Backends** — the IR is handed to one of several code generators, selected by the
 `backend` and `newCodegen` settings. The accepted `backend` names are listed in the
-`backends` table in `src/shared.js` — `js` (default), `c`, `cuda`, `cpp` —
+`backends` table in `src/shared.js` — `js` (default), `c`, `c-old`, `cuda`, `cpp` —
 and an unknown name is rejected rather than silently treated as `js`:
 - `src/simple-codegen.js`, `src/simple-loopgen.js`: generate JavaScript (the default).
   The generated code is evaluated with `src/simple-runtime.js` in scope, which
   implements the built-in operations at runtime.
-- `src/new-codegen.js`: a loop-scheduling code generator that emits each assignment
+- `src/c1/new-codegen.js`: a loop-scheduling code generator that emits each assignment
   exactly once. Used both for the JavaScript backend
-  (`newCodegen: true`) and by the C backend.
-- `src/cgen/`: the C backend. Emits a C file
-  against the runtime header in `runtime/`, and runs the resulting binary. This is the
-  backend described in the VLDB paper linked below.
-- `src/c1-ir.js`, `src/c1-codegen.js`: the original ("c1") pipeline. It is superseded
+  (`newCodegen: true`) and by the `c-old` backend.
+- `src/c/`: the `c` backend. Generates C from the same loop schedule as the
+  JavaScript backend, against `runtime/rhyme_rt.h`, with typed storage where the
+  schema allows it, and runs the resulting binary.
+- `src/c-old/`: the `c-old` and `cuda` backends, the original C backend described in
+  the VLDB paper linked below. Emits C against `runtime/rhyme.h`.
+- `src/c-utils/`: what both C backends share — compiler driving, runtime paths, C
+  syntax builders.
+- `src/c1/c1-ir.js`, `src/c1/c1-codegen.js`: the original ("c1") pipeline. It is superseded
   by `simple-eval.js`, and is kept as a reference that the tests cross-check against
   (and as `api.compileC1`/`api.compileC1Opt`).
 
@@ -172,8 +176,8 @@ and an unknown name is rejected rather than silently treated as `js`:
 **Other directories:**
 - `test/`: the test suite (see below).
 - `data/`: JSON and CSV inputs used by the tests.
-- `runtime/`: `rhyme.h` and `rhyme.hpp`, the runtime headers included by
-  generated C and C++ code.
+- `runtime/`: the runtime headers included by generated code — `rhyme_rt.h` for
+  the `c` backend, `rhyme.h` for `c-old`, `rhyme.hpp` for `cpp`.
 - `demos/`: standalone HTML demos of the visualization features.
 - `third-party/`: vendored dependencies for the C/C++ backends (yyjson, nlohmann/json).
 
@@ -187,8 +191,8 @@ The tests are grouped as follows:
   query through all four JavaScript pipelines and checks they agree; the latter
   calls `simple-eval` directly.
 - `test/typing/`: the type system.
-- `test/cgen/`: the C backend. These compile generated C with `gcc` and run it, so
-  they need a working C toolchain.
+- `test/c/`, `test/c-old/`, `test/cpp/`: the `c`, `c-old` and `cpp` backends.
+  These compile generated code and run it, so they need a working C/C++ toolchain.
 - `test/aoc/`: Advent of Code solutions written in Rhyme, used as larger end-to-end
   tests.
 - `test/tpch/`, `test/json-bench/`: benchmark-derived suites. They need datasets that

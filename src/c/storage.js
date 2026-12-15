@@ -1,9 +1,9 @@
-// Storage plan for the tmps of a c-new program: where each assignment's
-// slots live, decided from the types the checker annotated (cnew/types.js).
+// Storage plan for the tmps of a program of the c backend: where each assignment's
+// slots live, decided from the types the checker annotated (c/types.js).
 //
 //   boxed    an rh_val tree walked with rh_slot. Holds anything.
 //   scalar   a tmp with no free vars, as a C local of its value's type
-//            (c-codegen.js, "scalar tmps")
+//            (c/codegen.js, "scalar tmps")
 //   table    a typed hash table (rh_tab in rhyme_rt.h, one level per key)
 //            of values of one type, { keys, value }. Two kinds:
 //            - a tmp keyed by its free vars (an aggregate per group)
@@ -17,13 +17,13 @@
 //            a copy's objects are the child tables at its level); a
 //            record's field also has col, its column
 //
-// settings.cnewUnboxTables = false keeps tables boxed, as "cnewUnboxTables: false".
+// settings.cUnboxTables = false keeps tables boxed, as "cUnboxTables: false".
 //
-// A tmp is unboxed only when every part has a concrete type (cnew/types.js
+// A tmp is unboxed only when every part has a concrete type (c/types.js
 // unboxedType): its value a number or boolean and, for a table, each key an
 // integer or a string.
 // Anything else stays boxed, with the reason recorded -- the plan is in the
-// c-new explain record, as `storage`, to show what stays boxed and why.
+// c backend's explain record, as `storage`, to show what stays boxed and why.
 //
 // Only reducers with a scalar result qualify: a number or boolean, or a
 // string that first / last / single pick. Objects (update),
@@ -34,10 +34,10 @@
 // as a whole object. Its value is boxed where a boxed consumer reads it.
 // A result table is the exception: it is an object, read whole as well (the
 // query's result, a generator, a get with a computed key) -- typed where the
-// key's type fits a level (c-codegen.js, reading tables), otherwise through
+// key's type fits a level (c/codegen.js, reading tables), otherwise through
 // its boxed view, rh_tabv.
 //
-// settings.cnewUnbox = false keeps everything boxed.
+// settings.cUnbox = false keeps everything boxed.
 
 const { cTypes, isIntegerType, unboxedType } = require("./types")
 const { reducerOf } = require("./reducers")
@@ -207,10 +207,10 @@ let planResultTables = (assignments, filters, plans) => {
 
 // ir: simple-eval's backendIR (settings, filters, assignments)
 let planStorage = ir => {
-  if (ir.settings?.cnewUnbox === false) return ir.assignments.map(() => ({ storage: "boxed", reason: "cnewUnbox: false" }))
+  if (ir.settings?.cUnbox === false) return ir.assignments.map(() => ({ storage: "boxed", reason: "cUnbox: false" }))
   let plans = ir.assignments.map(q => planTmp(q, ir.filters))
-  if (ir.settings?.cnewUnboxTables === false)
-    return plans.map(p => p.storage == "table" ? { storage: "boxed", reason: "cnewUnboxTables: false" } : p)
+  if (ir.settings?.cUnboxTables === false)
+    return plans.map(p => p.storage == "table" ? { storage: "boxed", reason: "cUnboxTables: false" } : p)
   planResultTables(ir.assignments, ir.filters, plans)
   return plans
 }
