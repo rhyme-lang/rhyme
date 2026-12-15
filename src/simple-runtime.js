@@ -243,7 +243,6 @@ rt.pure.sort = (x1, ...x2) => {
 
 rt.pure.year = () => { throw new Error("'year' is not supported in simple-runtime") }
 rt.pure.hour = () => { throw new Error("'hour' is not supported in simple-runtime") }
-rt.pure.dot = () => { throw new Error("'dot' is not supported in simple-runtime") }
 
 // number of characters of a string, or of entries of an array or object
 rt.pure.length = (x1) => {

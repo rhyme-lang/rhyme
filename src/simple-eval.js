@@ -216,7 +216,7 @@ let extract0 = q => {
       mode = "inplace"
     }
     // A constant key stays as it is
-    if (e1.key == "const" && settings.backend != "c-old" && settings.backend != "cuda")
+    if (e1.key == "const" && settings.backend != "c-old")
       return { ...q, key: "update", arg: [e0,e1,e2], mode: mode }
     if (e1.key != "var" && e1.key != "placeholder" && (e1.key != "pure" || e1.op != "vars")) {
       let prefix = { key:"mkset", arg:[e1] }
@@ -984,10 +984,6 @@ let compile = (q,userSettings={}) => {
     //  2: multiple vars encoded using (vars *A *B *C)
   }
 
-  if (settings.backend == "cuda") {
-    q = cOld.findMatmuls(q)
-  }
-
   // Deduplicate
   //   deduplication turns the tree-structure IR into a DAG
   //   so later passes on the IR should be aware of that and
@@ -1071,7 +1067,7 @@ let compile = (q,userSettings={}) => {
   if (settings.newCodegen)
     return translateToNewCodegen(q)
 
-  if (settings.backend == "c-old" || settings.backend == "cuda") {
+  if (settings.backend == "c-old") {
     let ir = {filters, assignments, vars, order, pseudo}
     return cOld.generateC(q, ir, settings)
   }

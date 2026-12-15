@@ -1179,28 +1179,6 @@ let _validateIRQuery = (schema, varMap, q) => {
             if (!isUnknown(t1) && !isNever(t1) && (isString(t1) || isObject(t1)))
                 return {type: types.u32, props: p1}
             return {type: types.u32, props: union(p1, nothingSet)}
-        } else if (q.op == "dot") {
-            let {type: t1, props: p1} = argTups[0]
-            let {type: t2, props: p2} = argTups[1]
-
-            if (!isDense(t1) || t1.tagData.dim != 1)
-                throw new Error("Expect dense vector of dim 1 but got: " + prettyType(t1) + "\nReceived from query: " + pretty(q.arg[0]))
-
-            if (!isDense(t2) || t2.tagData.dim != 1)
-                throw new Error("Expect dense vector of dim 1 but got: " + prettyType(t2) + "\nReceived from query: " + pretty(q.arg[1]))
-
-            return {type: types.f32, props: union(p1, p2)}
-        } else if (q.op == "matmul") {
-            let {type: t1, props: p1} = argTups[0]
-            let {type: t2, props: p2} = argTups[1]
-
-            if (!isDense(t1)  || t1.tagData.dim != 2)
-                throw new Error("Expect dense tensor of dim 2 but got: " + prettyType(t1) + "\nReceived from query: " + pretty(q.arg[0]))
-
-            if (!isDense(t2) || t2.tagData.dim != 2)
-                throw new Error("Expect dense tensor of dim 2 but got: " + prettyType(t2) + "\nReceived from query: " + pretty(q.arg[1]))
-
-            return {type: t1, props: union(p1, p2)}
         }
         throw new Error("Pure operation not implemented: " + q.op)
     } else if (q.key === "hint") {
@@ -1863,12 +1841,6 @@ let convertAST = (schema, q, dontConvertVar = false) => {
             q.arg = q.arg.map($convertAST)
             return q
         } else if (q.op == "singleton") {
-            q.arg = q.arg.map($convertAST)
-            return q
-        } else if (q.op == "dot") {
-            q.arg = q.arg.map($convertAST)
-            return q
-        } else if (q.op == "matmul") {
             q.arg = q.arg.map($convertAST)
             return q
         }

@@ -67,7 +67,6 @@ let nestedHashSize
 let bucketSize
 let arraySize
 
-let backend
 
 let getDeps = q => [...q.fre, ...q.tmps.map(tmpSym)]
 
@@ -138,8 +137,6 @@ let reset = (settings) => {
 
   visitedAssignments = {}
 
-  backend = settings.backend
-
   hashSize = settings.hashSize || 256
   nestedHashSize = settings.nestedHashSize || 256
   bucketSize = settings.bucketSize || 64
@@ -162,20 +159,10 @@ let stripConverts = q => {
 }
 
 let initializeProlog = () => {
-  if (backend == "cuda") {
-    prolog0.push("#include <cuda_runtime.h>")
-    prolog0.push("#include <cublas_v2.h>")
-  }
-
   prolog0.push(`#include "rhyme.h"`)
 
   prolog0.push(`typedef int (*__compar_fn_t)(const void *, const void *);`)
   prolog1.push("int main() {")
-
-  if (backend == "cuda") {
-    c.declareVar(prolog1)("cublasHandle_t", "handle")
-    c.stmt(prolog1)(c.call("cublasCreate", "&handle"))
-  }
 }
 
 // construct the prolog with prolog0 and prolog1
@@ -1148,49 +1135,6 @@ let emitPure = (buf, q) => {
     }
 
     return res
-  } else if (q.op == "dot") {
-    let [e1, e2] = q.arg.map(e => emitPath(buf, e))
-    let cType = "float"
-
-    let moveToDevice = (e) => {
-      let mem = symbol.getSymbol("h_vec")
-      let idx = symbol.getSymbol("idx")
-      let max = symbol.getSymbol("max")
-      let iter = symbol.getSymbol("iter")
-      let len = symbol.getSymbol("N")
-      c.declareSize(buf)(len, c.call("yyjson_arr_size", e1.val))
-      c.declarePtr(buf)(cType, mem, c.cast(cType + " *", c.malloc(cType, len)))
-      c.declareSize(buf)(idx)
-      c.declareSize(buf)(max)
-      c.declarePtr(buf)("yyjson_val", iter)
-      buf.push(`yyjson_arr_foreach(${e.val}, ${idx}, ${max}, ${iter}) {`)
-      buf.push(`${mem}[${idx}] = (float)yyjson_get_int(${iter});`)
-      buf.push(`}`)
-
-      let cuMem = symbol.getSymbol("d_vec")
-      c.declarePtr(buf)(cType, cuMem)
-      c.stmt(buf)(c.call("cudaMalloc", `&${cuMem}`, `${len} * sizeof(${cType})`))
-      c.stmt(buf)(c.call("cudaMemcpy", cuMem, mem, `${len} * sizeof(${cType})`, "cudaMemcpyHostToDevice"))
-
-      return { size: len, cuMem }
-    }
-
-    if (e1.tag != TAG.JSON || e2.tag != TAG.JSON) {
-      throw new Error("Expect json data on two sides for now")
-    }
-
-    let { size: size1, cuMem: cuMem1 } = moveToDevice(e1)
-    let { size: size2, cuMem: cuMem2 } = moveToDevice(e2)
-
-    let res = symbol.getSymbol("res")
-    c.declareVar(buf)(cType, res, 0)
-
-    c.stmt(buf)(c.call("cublasSdot", "handle", size1, cuMem1, "1", cuMem2, "1", "&" + res))
-
-    return value.primitive(types.f32, res)
-  } else if (q.op == "matmul") {
-    console.log(pretty(q))
-    throw new Error("Not implemented yet")
   } else {
     throw new Error("Pure operation not supported: " + pretty(q))
   }
@@ -1232,106 +1176,6 @@ let emitPath = (buf, q) => {
   }
 }
 
-
-/**
- * 
- * Performs pattern matching to find matrix multiplications.
- * 
- */
-let findMatmuls = q => {
-  let isGroupByVar = q => {
-    let [e0, e1, e2, e3] = q.arg
-    let e0EmpObj = e0.key == "const" && JSON.stringify(e0.op) == "{}"
-    let e1Var = e1.key == "var"
-    let e2Stateful = e2.key == "update" || e2.key == "stateful"
-    let noMkSet = e3 === undefined
-
-    return e0EmpObj && e1Var && e2Stateful && noMkSet
-  }
-
-  let extractGetPath = (q) => {
-    if (q.key == "get" && q.arg[1].key == "var") {
-      let [root, path] = extractGetPath(q.arg[0])
-      path.push(q.arg[1].op)
-      return [root, path]
-    } else {
-      return [q, []]
-    }
-  }
-
-  let checkMACOp = (q, v1, v2) => {
-    if (!same(q.fre, [v1, v2])) {
-      return false
-    }
-
-    let q1 = q.arg[0]
-    if (q1.key != "pure" || q1.op != "times") {
-      return false
-    }
-
-    let [e0, e1] = q1.arg
-    let [root0, path0] = extractGetPath(e0)
-    let [root1, path1] = extractGetPath(e1)
-
-    root0 = findMatmuls(root0)
-    root1 = findMatmuls(root1)
-
-    if (path0.length != 2 || path1.length != 2) {
-      return false
-    }
-
-    if (path0[1] == path1[0] && path0[0] == v1 && path1[1] == v2) {
-      return [root0, root1]
-    }
-    if (path1[1] == path0[0] && path1[0] == v1 && path0[1] == v2) {
-      return [root0, root1]
-    }
-
-    return false
-  }
-
-  if (q.key == "update") {
-    // Try to see if we can find a matmul here
-    // console.log("trying to find matmul")
-    let qGroupByVar = isGroupByVar(q)
-    if (!qGroupByVar) {
-      q.arg = q.arg.map(findMatmuls)
-      return q
-    }
-    let inner = q.arg[2]
-    if (inner.key != "update") {
-      q.arg = q.arg.map(findMatmuls)
-      return q
-    }
-
-    let innerGroupByVar = isGroupByVar(inner)
-    if (!innerGroupByVar) {
-      q.arg = q.arg.map(findMatmuls)
-      return q
-    }
-    let aggr = inner.arg[2]
-    if (aggr.key != "stateful" || aggr.op != "sum") {
-      q.arg = q.arg.map(findMatmuls)
-      return q
-    }
-
-    let outerVar = q.arg[1].op
-    let innerVar = inner.arg[1].op
-    let res = checkMACOp(aggr, outerVar, innerVar)
-    if (!res) {
-      q.arg = q.arg.map(findMatmuls)
-      return q
-    }
-
-    console.log("matmul???")
-
-    return { key: "pure", op: "matmul", arg: res }
-  } else if (q.arg) {
-    q.arg = q.arg.map(findMatmuls)
-  }
-
-  return q
-}
 
 // Collect all the used columns.
 // e.g. if an integer column is used, it will be extracted
@@ -1789,7 +1633,7 @@ let emitCode = (q, ir, settings) => {
   // lays a record out as one C value per field and cannot represent that.
   let checkNoMaybeRecord = e => {
     if (e.key == "record" && e.mode == "maybe")
-      throw new Error("c backend: maybe records ({...}?) are not supported -- " + pretty(e))
+      throw new Error("c-old backend: maybe records ({...}?) are not supported -- " + pretty(e))
     e.arg?.forEach(checkNoMaybeRecord)
   }
   ;[q, ...assignments, ...filters].forEach(checkNoMaybeRecord)
@@ -1834,9 +1678,6 @@ let emitCode = (q, ir, settings) => {
 
   c.printErr(epilog)(`\\n\\nTiming:\\n\\tInitializaton:\\t%ld μs\\n\\tRuntime:\\t%ld μs\\n\\tTotal:\\t\\t%ld μs\\n`, c.sub(t1, t0), c.sub(t2, t1), c.sub(t2, t0))
 
-  if (backend == "cuda") {
-    c.stmt(epilog)(c.call("cublasDestroy", "handle"))
-  }
   c.return(epilog)("0")
   epilog.push("}")
 
@@ -1866,7 +1707,7 @@ let emitCode = (q, ir, settings) => {
     prolog,
     epilog
   }
-  // new-codegen's C target, for both "c-old" and "cuda"
+  // new-codegen's C target
   return generate(newCodegenIR, "c")
 }
 
@@ -1880,9 +1721,7 @@ let generateC = (q, ir, settings) => {
   let outFile = settings.outFile || "tmp"
   let outDir = settings.outDir || paths.defaultOutDir()
 
-  let ext = settings.backend == "c-old" ? ".c" : ".cu"
-
-  let cFile = path.join(outDir, outFile + ext)
+  let cFile = path.join(outDir, outFile + ".c")
   let out = path.join(outDir, outFile)
   let code = emitCode(q, ir, settings)
 
@@ -1890,9 +1729,8 @@ let generateC = (q, ir, settings) => {
   // Read them now: writeAndCompile only gets to them after awaiting, by which
   // time a concurrent compile may have overwritten them.
   let needsYYJSON = !!(inputFiles["json"] || inputFiles["ndjson"] || usesYYJSON)
-  let needsCublas = backend == "cuda"
 
-  let compiler = settings.backend == "c-old" ? (settings.compiler || "gcc") : "nvcc"
+  let compiler = settings.compiler || "gcc"
   let optFlags = settings.optFlags || ["-O3"]
 
   async function func() {
@@ -1913,7 +1751,6 @@ let generateC = (q, ir, settings) => {
       cFlags: settings.cFlags,
       includePaths: settings.includePaths,
       needsYYJSON,
-      needsCublas,
       verbose: settings.verbose,
     })
     func.explain.cFile = cFile

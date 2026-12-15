@@ -119,7 +119,7 @@ This will generate a file `umd/rhyme-lang.min.js` that you can include in your H
 
 ### Code Structure
 A Rhyme query is parsed into an AST, lowered to an intermediate
-representation (IR), analyzed, and then turned into generated JavaScript (or C/CUDA)
+representation (IR), analyzed, and then turned into generated JavaScript (or C)
 code that is compiled and run against the input data.
 
 **Frontend** — query text or JS objects to stratified IR:
@@ -145,7 +145,7 @@ code that is compiled and run against the input data.
 
 **Backends** — the IR is handed to one of several code generators, selected by the
 `backend` and `newCodegen` settings. The accepted `backend` names are listed in the
-`backends` table in `src/shared.js` — `js` (default), `c`, `c-old`, `cuda`, `cpp` —
+`backends` table in `src/shared.js` — `js` (default), `c`, `c-old`, `cpp` —
 and an unknown name is rejected rather than silently treated as `js`:
 - `src/simple-codegen.js`, `src/simple-loopgen.js`: generate JavaScript (the default).
   The generated code is evaluated with `src/simple-runtime.js` in scope, which
@@ -156,7 +156,7 @@ and an unknown name is rejected rather than silently treated as `js`:
 - `src/c/`: the `c` backend. Generates C from the same loop schedule as the
   JavaScript backend, against `runtime/rhyme_rt.h`, with typed storage where the
   schema allows it, and runs the resulting binary.
-- `src/c-old/`: the `c-old` and `cuda` backends, the original C backend described in
+- `src/c-old/`: the `c-old` backend, the original C backend described in
   the VLDB paper linked below. Emits C against `runtime/rhyme.h`.
 - `src/c-utils/`: what both C backends share — compiler driving, runtime paths, C
   syntax builders.

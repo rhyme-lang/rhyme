@@ -86,7 +86,6 @@ ops.pure.isUndef = true
 ops.pure.asObj = true
 ops.pure.asNum = true
 
-ops.pure.dot = true
 ops.pure.flatten = true
 
 // stateful operations
@@ -130,7 +129,6 @@ let backends = exports.backends = {
   "js":    true,
   "c":     true, // src/c, on runtime/rhyme_rt.h
   "c-old": true, // src/c-old, the original C backend, on runtime/rhyme.h
-  "cuda":  true, // src/c-old as well
   "cpp":   true,
 }
 

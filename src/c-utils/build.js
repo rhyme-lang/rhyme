@@ -1,5 +1,5 @@
 // Driving the C compiler: shared by the "c" backend (src/c) and the "c-old"
-// and "cuda" backends (src/c-old).
+// backend (src/c-old).
 
 // Run a command with an argv array rather than a shell string: the include
 // paths we pass are absolute paths into node_modules, which routinely contain
@@ -68,7 +68,7 @@ let prepareRuntime = async (settings = {}) => {
 // -I<runtime>. Flags are arrays, one argv entry per element, so a path with
 // spaces stays intact.
 let compile = async ({ cFile, out, compiler, optFlags, cFlags, includePaths,
-  needsYYJSON, needsCublas, verbose }) => {
+  needsYYJSON, verbose }) => {
   let log = (s) => { if (verbose) console.error(s) }
 
   const paths = require('./paths')
@@ -90,7 +90,6 @@ let compile = async ({ cFile, out, compiler, optFlags, cFlags, includePaths,
       flags.push(paths.yyjsonSrc)
     }
   }
-  if (needsCublas) flags.push("-lcublas")
   // libm: the runtimes call fmod, trunc, ... On Linux/glibc they live in a
   // separate library; on macOS libSystem has them and -lm is a no-op.
   flags.push("-lm")

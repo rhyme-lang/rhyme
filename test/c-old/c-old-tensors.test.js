@@ -3,15 +3,7 @@ const { compile } = require('../../src/simple-eval')
 const { typing, types } = require('../../src/typing')
 
 const fs = require('fs/promises')
-const { execFileSync } = require('child_process')
 const { prepareRuntime } = require('../../src/c-old/codegen')
-
-let hasCuda = false
-try {
-  execFileSync('nvcc', ['--version'], { stdio: 'ignore' })
-  hasCuda = true
-} catch (e) {}
-let testCuda = hasCuda ? test : test.skip
 
 let outDir = "out/tensors"
 
@@ -107,25 +99,6 @@ test("matmul", async () => {
   expect(JSON.parse(res)).toEqual(expected)
 })
 
-// test("matmulCuda", async () => {
-//   let query = rh`{*i: {*j: sum(${matA}.*i.*k * ${matB}.*k.*j)}}`
-
-//   let func = await compile(query, { backend: "cuda", outDir, outFile: "matmul", enableOptimizations: false })
-//   let res = await func()
-
-//   let expected = { 0: { 0: 9, 1: 12, 2: 15 }, 1: { 0: 19, 1: 26, 2: 33 } }
-//   expect(JSON.parse(res)).toEqual(expected)
-// })
-
-// test("matmulCuda1", async () => {
-//   let mulAB = rh`{*i0: {*j0: sum(${matA}.*i0.*k0 * ${matB}.*k0.*j0)}}`
-
-//   let query = rh`{*i1: {*j1: sum(${mulAB}.*i1.*k1 * ${matB}.*k1.*j1)}}`
-
-//   let func = await compile(query, { backend: "cuda", outDir, outFile: "matmul", enableOptimizations: false })
-//   let res = await func()
-// })
-
 test("hadamard", async () => {
   let query = rh`{*i: {*j: ${matA}.*i.*j * ${matA}.*i.*j}}`
 
@@ -140,16 +113,6 @@ test("dotProduct", async () => {
   let query = rh`sum(${vecA}.*i * ${vecB}.*i)`
 
   let func = await compile(query, { backend: "c-old", outDir, outFile: "dotProduct" })
-  let res = await func()
-
-  let expected = 10
-  expect(JSON.parse(res)).toEqual(expected)
-})
-
-testCuda("dotProductCuda", async () => {
-  let query = rh`dotProduct ${vecA} ${vecB}`
-
-  let func = await compile(query, { backend: "cuda", outDir, outFile: "dotProductCuda" })
   let res = await func()
 
   let expected = 10
