@@ -844,6 +844,22 @@ static inline bool rh_str_index_of(rh_str s, uint32_t *out) {
   return true;
 }
 
+// A string spelling an integer as String(k) would, e.g. "-1", not "-01",
+// "1.0" or "-0"; what rh_to_key leaves of an integer that is not an index.
+static inline bool rh_str_int_of(rh_str s, int64_t *out) {
+  uint32_t i = s.len > 0 && s.ptr[0] == '-' ? 1 : 0;
+  if (s.len == i || s.len - i > 19) return false;
+  if (s.ptr[i] == '0' && (s.len - i > 1 || i)) return false;
+  uint64_t d = 0;
+  for (uint32_t j = i; j < s.len; j++) {
+    if (s.ptr[j] < '0' || s.ptr[j] > '9') return false;
+    d = d * 10 + (uint64_t)(s.ptr[j] - '0');
+  }
+  if (d > (i ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX)) return false;
+  *out = i ? (int64_t)(0 - d) : (int64_t)d;
+  return true;
+}
+
 // An array index the way JS recognizes one: a non-negative integer (-0
 // included), or a string spelling one canonically. Anything else names a
 // property no array has.
@@ -969,7 +985,7 @@ static inline void rh_map_reindex(rh_map *m, uint32_t cap) {
 
 // The index position of a canonical key with hash h: the one holding its
 // entry, or the empty one where its entry would go.
-static inline uint32_t rh_map_find(rh_map *m, rh_val key, unsigned long h) {
+static inline uint32_t rh_map_probe(rh_map *m, rh_val key, unsigned long h) {
   uint32_t p = (uint32_t)(h & (m->index_cap - 1));
   while (m->index[p] != -1) {
     rh_entry *e = &m->entries[m->index[p]];
@@ -983,7 +999,7 @@ static inline uint32_t rh_map_find(rh_map *m, rh_val key, unsigned long h) {
 // reports which.
 static inline rh_entry *rh_map_slot_k(rh_map *m, rh_val key, bool *created) {
   unsigned long h = rh_key_hash(key);
-  uint32_t p = rh_map_find(m, key, h);
+  uint32_t p = rh_map_probe(m, key, h);
   if (m->index[p] != -1) {
     if (created) *created = false;
     return &m->entries[m->index[p]];
@@ -1010,7 +1026,7 @@ static inline rh_entry *rh_map_slot_k(rh_map *m, rh_val key, bool *created) {
 }
 
 static inline rh_val rh_map_get_k(rh_map *m, rh_val key) {
-  uint32_t p = rh_map_find(m, key, rh_key_hash(key));
+  uint32_t p = rh_map_probe(m, key, rh_key_hash(key));
   return m->index[p] == -1 ? rh_undef : m->entries[m->index[p]].val;
 }
 
@@ -1086,7 +1102,7 @@ typedef struct rh_ttype {
 } rh_ttype;
 
 static inline uint32_t rh_tt_ncols(const rh_ttype *ty) { return ty->cols ? ty->ncols : 1; }
-static inline uint8_t rh_tt_col(const rh_ttype *ty, uint32_t k) { return ty->cols ? ty->cols[k] : ty->val; }
+static inline uint8_t rh_tt_col_type(const rh_ttype *ty, uint32_t k) { return ty->cols ? ty->cols[k] : ty->val; }
 
 typedef struct rh_tab {
   const rh_ttype *ty;
@@ -1095,7 +1111,7 @@ typedef struct rh_tab {
   uint32_t *hash;    // string keys: each key's hash, kept for reindexing
   int32_t *index;    // open-addressed, -1 empty, else a position
   uint32_t index_cap;
-  // the value columns, cap values each of its C type (rh_tt_col): inline,
+  // the value columns, cap values each of its C type (rh_tt_col_type): inline,
   // so that a column's base is at a fixed offset, one load from t
   void *col[];
 } rh_tab;
@@ -1119,7 +1135,7 @@ static inline rh_tab *rh_tab_new(const rh_ttype *ty) {
     t->hash = NULL;
   }
   for (uint32_t k = 0; k < ncols; k++)
-    t->col[k] = rh_alloc((size_t)rh_tv_size[rh_tt_col(ty, k)] * t->cap);
+    t->col[k] = rh_alloc((size_t)rh_tv_size[rh_tt_col_type(ty, k)] * t->cap);
   t->index_cap = 16;
   t->index = (int32_t *)rh_alloc(sizeof(int32_t) * t->index_cap);
   memset(t->index, 0xff, sizeof(int32_t) * t->index_cap);
@@ -1161,7 +1177,7 @@ RH_OUT_OF_LINE uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
       t->keys.i = (int64_t *)rh_tab_regrow(t->keys.i, n * sizeof(int64_t), 2 * n * sizeof(int64_t));
     }
     for (uint32_t k = 0; k < ncols; k++) {
-      size_t vs = rh_tv_size[rh_tt_col(t->ty, k)];
+      size_t vs = rh_tv_size[rh_tt_col_type(t->ty, k)];
       t->col[k] = rh_tab_regrow(t->col[k], n * vs, 2 * n * vs);
     }
     t->cap *= 2;
@@ -1169,7 +1185,7 @@ RH_OUT_OF_LINE uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
   uint32_t pos = t->count++;
   t->index[p] = (int32_t)pos;
   for (uint32_t k = 0; k < ncols; k++) {
-    size_t vs = rh_tv_size[rh_tt_col(t->ty, k)];
+    size_t vs = rh_tv_size[rh_tt_col_type(t->ty, k)];
     memset((char *)t->col[k] + pos * vs, 0, vs);
   }
   return pos;
@@ -1248,7 +1264,7 @@ static inline rh_val rh_rowv(rh_tab *t, uint32_t pos) {
 // One cell, column k at a position, boxed: a scalar or string as its value,
 // a child table as its view (rh_tabv). Always a single column's value.
 static inline rh_val rh_tab_cell(const rh_tab *t, uint32_t k, uint32_t pos) {
-  switch (rh_tt_col(t->ty, k)) {
+  switch (rh_tt_col_type(t->ty, k)) {
     case RH_TV_BOOL: return rh_bool(RH_TAB_COL(t, bool, k, pos));
     case RH_TV_U8: return rh_i64(RH_TAB_COL(t, uint8_t, k, pos));
     case RH_TV_U16: return rh_i64(RH_TAB_COL(t, uint16_t, k, pos));
@@ -1286,22 +1302,6 @@ static inline rh_val rh_tab_key(const rh_tab *t, uint32_t pos) {
   return rh_to_key(rh_i64(t->keys.i[pos]));
 }
 
-// A string spelling an integer as String(k) would, e.g. "-1", not "-01",
-// "1.0" or "-0"; what rh_to_key leaves of an integer that is not an index.
-static inline bool rh_str_int_of(rh_str s, int64_t *out) {
-  uint32_t i = s.len > 0 && s.ptr[0] == '-' ? 1 : 0;
-  if (s.len == i || s.len - i > 19) return false;
-  if (s.ptr[i] == '0' && (s.len - i > 1 || i)) return false;
-  uint64_t d = 0;
-  for (uint32_t j = i; j < s.len; j++) {
-    if (s.ptr[j] < '0' || s.ptr[j] > '9') return false;
-    d = d * 10 + (uint64_t)(s.ptr[j] - '0');
-  }
-  if (d > (i ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX)) return false;
-  *out = i ? (int64_t)(0 - d) : (int64_t)d;
-  return true;
-}
-
 // obj[key] for any key: the property name key stands for, looked up in the
 // table's key type
 static inline rh_val rh_tab_get(const rh_tab *t, rh_val key) {
@@ -1334,7 +1334,8 @@ static inline rh_val rh_row_get(rh_val row, rh_val key) {
 // ----- arrays -----
 //
 // Backs the `array` stateful op. Arena-allocated and grown by
-// doubling; like everything else here it is never freed.
+// doubling; like everything else here it is never freed. Also here: their
+// String(x), the join rh_sb_string uses.
 
 typedef struct rh_arr {
   rh_val *items;
@@ -1373,8 +1374,6 @@ static inline rh_val rh_stateful_array(rh_val s, rh_val x) {
   rh_arr_push(s.u.arr, x);
   return s;
 }
-
-// ----- array rendering -----
 
 // Array.prototype.join with ",": null and undefined elements render empty,
 // everything else as String(x) -- nested arrays recursively.
@@ -1548,7 +1547,7 @@ static inline rh_val rh_record_maybe(int n, ...) {
 // The character at UTF-16 index i, as JS's s[i] reads it. Divergence: an index
 // landing on half of a surrogate pair is undefined here, since a lone
 // surrogate has no UTF-8 encoding.
-static inline rh_val rh_str_index(rh_str s, uint32_t i) {
+static inline rh_val rh_str_char_at(rh_str s, uint32_t i) {
   uint32_t pos = 0, unit = 0, l;
   while (pos < s.len) {
     uint32_t cp = rh_utf8_at(s.ptr, s.len, pos, &l);
@@ -1741,7 +1740,7 @@ static inline rh_val rh_get(rh_val obj, rh_val key) {
   }
   if (obj.tag == RH_STR) {
     if (!rh_index(key, &i)) return rh_undef;
-    return rh_str_index(rh_val_str(obj), i);
+    return rh_str_char_at(rh_val_str(obj), i);
   }
   return rh_undef;
 }

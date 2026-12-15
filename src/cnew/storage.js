@@ -40,17 +40,8 @@
 // settings.cnewUnbox = false keeps everything boxed.
 
 const { cTypes, isIntegerType, unboxedType } = require("./types")
+const { reducerOf } = require("./reducers")
 const { prettyType } = require("../prettyprint")
-
-// reducers whose state is a single value of the result's type
-const scalarReducers = {
-  sum: true, product: true, count: true, min: true, max: true,
-  first: true, last: true, single: true, any: true, all: true,
-}
-
-// reducers that keep one of their argument's values, which may be a string
-// (any keeps one too, but typing makes it boolean)
-const pickReducers = { first: true, last: true, single: true }
 
 // the kind of value a type is, for matching a reducer's argument to its state
 let kindOf = t => t == "string" ? "string" : t == "boolean" ? "boolean" : t in cTypes ? "number" : null
@@ -75,16 +66,17 @@ let planTmp = (q, filters) => {
   if (q.key == "update") return boxed("object construction")
   if (q.key == "prefix") return boxed("prefix")
   if (q.key != "stateful") return boxed("unexpected " + q.key)
-  if (!scalarReducers[q.op]) return boxed("collection reducer " + q.op)
+  let r = reducerOf(q.op)
+  if (!r?.typed) return boxed("collection reducer " + q.op)
 
   // the value: a number or boolean, or a string that a reducer picks
   let val = unboxedType(q.schema)
-  if (!(val in cTypes || (val == "string" && pickReducers[q.op]))) return boxed("value " + describe(q.schema))
+  if (!(val in cTypes || (val == "string" && r.picks))) return boxed("value " + describe(q.schema))
 
   // the argument, for a reducer that keeps its values: of the same kind, and
   // typed -- an untyped argument keeps JS semantics, boxed. count keeps only
   // whether it is there; all only that it is.
-  if (q.op != "count" && q.op != "all") {
+  if (!r.presence) {
     let arg = q.arg[0].schema
     if (kindOf(unboxedType(arg)) != kindOf(val)) return boxed("argument " + describe(arg))
   }
