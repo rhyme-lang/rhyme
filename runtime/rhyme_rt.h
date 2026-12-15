@@ -274,10 +274,13 @@ static inline uint64_t rh_mix64(uint64_t x) {
   return x;
 }
 
+// djb2 over the bytes, then mixed: djb2 alone keeps structured keys --
+// "user_1", "user_2", ... -- nearly consecutive in its low bits, which a
+// power-of-two index masks off, so linear probing piles them into long runs
 static inline unsigned long rh_hash_str(const char *s, uint32_t n) {
   unsigned long h = 5381;
   for (uint32_t i = 0; i < n; i++) h = ((h << 5) + h) + (unsigned char)s[i];
-  return h;
+  return (unsigned long)rh_mix64(h);
 }
 
 // Decode the UTF-8 code point at s[i]; *len gets its byte length. Malformed
