@@ -726,7 +726,7 @@ optimizer.elimCopies = (ir) => {
 //
 // which saves a tmp per value, its write and its read, and single's check
 // for a second, different value. The original C backend does the same at
-// emit time (cgen/codegen.js, isTrivialSingle).
+// emit time (c-old/codegen.js, isTrivialSingle).
 //
 // Runs on the tree before extract2, so that assignments, filters and
 // their deps are extracted from the result as usual. q is a DAG (after

@@ -6,7 +6,7 @@ const { generate } = require('./c1/new-codegen')
 const { preproc } = require('./preprocess')
 const { runtime } = require('./simple-runtime')
 const { pretty, setEmitPseudoState, emitPseudo } = require('./prettyprint')
-const cgen = require('./cgen/codegen')
+const cOld = require('./c-old/codegen')
 const { emitCodeLowLevelC, buildBinary } = require('./c-codegen')
 const { planStorage } = require('./cnew/storage')
 const { typing, types, typeSyms } = require('./typing')
@@ -74,7 +74,7 @@ let defaultSettings = {
   cnewUnboxTables: true,
 
   // the c backend defaults its own settings at the point of use,
-  // see reset() in cgen/codegen.js and cgen/collections.js
+  // see reset() in c-old/codegen.js and c-old/collections.js
 }
 
 
@@ -104,7 +104,7 @@ let reset = (userSettings) => {
   if (settings.backend == "c-new" && settings.newCodegen)
     throw new Error("backend 'c-new' does not support newCodegen")
 
-  // c-new schedules with opt-loopgen by default, as the original C backend
+  // c-new schedules with opt-loopgen by default, as the c-old backend
   // does (new-codegen.js): it fuses the passes emitLoops runs one per
   // assignment, and C pays for each pass. Only a default: an explicit
   // setting wins.
@@ -216,7 +216,7 @@ let extract0 = q => {
       mode = "inplace"
     }
     // A constant key stays as it is
-    if (e1.key == "const" && settings.backend != "c" && settings.backend != "cuda")
+    if (e1.key == "const" && settings.backend != "c-old" && settings.backend != "cuda")
       return { ...q, key: "update", arg: [e0,e1,e2], mode: mode }
     if (e1.key != "var" && e1.key != "placeholder" && (e1.key != "pure" || e1.op != "vars")) {
       let prefix = { key:"mkset", arg:[e1] }
@@ -985,7 +985,7 @@ let compile = (q,userSettings={}) => {
   }
 
   if (settings.backend == "cuda") {
-    q = cgen.findMatmuls(q)
+    q = cOld.findMatmuls(q)
   }
 
   // Deduplicate
@@ -1071,9 +1071,9 @@ let compile = (q,userSettings={}) => {
   if (settings.newCodegen)
     return translateToNewCodegen(q)
 
-  if (settings.backend == "c" || settings.backend == "cuda") {
+  if (settings.backend == "c-old" || settings.backend == "cuda") {
     let ir = {filters, assignments, vars, order, pseudo}
-    return cgen.generateC(q, ir, settings)
+    return cOld.generateC(q, ir, settings)
   }
 
   if (settings.backend == "cpp") {
@@ -1092,7 +1092,7 @@ let compile = (q,userSettings={}) => {
     }
 
     const nodePath = require('path')
-    const paths = require('./cgen/paths')
+    const paths = require('./c-utils/paths')
 
     let outFile = settings.outFile || "tmp"
     // baked into the generated code by emitCodeCPP as the location of the

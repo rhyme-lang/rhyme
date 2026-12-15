@@ -1068,7 +1068,7 @@ let _validateIRQuery = (schema, varMap, q) => {
         } else if (q.op == "combine") {
             // a composite key: missing if any part is
             // NOTE: typed as its first part only, but the key is built from
-            // all parts (see value.combinedKey in the C backend); its type
+            // all parts (see value.combinedKey in the c-old backend); its type
             // should be a tuple of the part types.
             return {type: argTups[0].type, props: unionProps(argTups)}
         } else if (q.op == "singleton") {
@@ -1107,7 +1107,7 @@ let _validateIRQuery = (schema, varMap, q) => {
                 props: unionProps(argTups)
             }
         } else if (q.op == "hour") {
-            // arg is an integer timestamp (see the C backend's gmtime call)
+            // arg is an integer timestamp (see the c-old backend's gmtime call)
             let {type: t1, props: p1} = argTups[0]
             if (!accepts(t1, integerType))
                 throw new Error("Unable to perform hour operation on non-integer type: " + prettyType(t1) + "\nReceived from query: " + pretty(q.arg[0]))

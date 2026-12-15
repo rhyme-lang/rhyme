@@ -1,6 +1,6 @@
-// Central settings store for cgen modules
+// Central settings store for c-old modules
 // This module holds the settings passed to the codegen entry point
-// and makes them accessible to all cgen modules
+// and makes them accessible to all c-old modules
 
 let settings = {}
 

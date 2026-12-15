@@ -1,4 +1,5 @@
-// Driving the C compiler: shared by the "c" and "c-new" backends.
+// Driving the C compiler: shared by the "c-new" backend (src/c-codegen.js) and
+// the "c-old" and "cuda" backends (src/c-old).
 
 // Run a command with an argv array rather than a shell string: the include
 // paths we pass are absolute paths into node_modules, which routinely contain

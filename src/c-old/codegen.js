@@ -16,7 +16,7 @@ const { unique, union, intersect, diff, subset, same } = sets
 const { tmpSym, quoteVar } = utils
 
 const { getSettings, resetSettings } = require("./settings")
-const build = require("./build")
+const build = require("../c-utils/build")
 
 // Input simple-eval IR
 let filters
@@ -150,7 +150,7 @@ let reset = (settings) => {
   nestedArrays = settings.nestedArrays || false
   usesYYJSON = false
 
-  // read straight off settings by cgen/print.js, so default it in place
+  // read straight off settings by c-old/print.js, so default it in place
   settings.format = settings.format || "json"
 }
 
@@ -1866,7 +1866,8 @@ let emitCode = (q, ir, settings) => {
     prolog,
     epilog
   }
-  return generate(newCodegenIR, backend == "cuda" ? "c" : backend)
+  // new-codegen's C target, for both "c-old" and "cuda"
+  return generate(newCodegenIR, "c")
 }
 
 let generateC = (q, ir, settings) => {
@@ -1874,12 +1875,12 @@ let generateC = (q, ir, settings) => {
 
   const fs = require('fs').promises
   const path = require('path')
-  const paths = require('./paths')
+  const paths = require('../c-utils/paths')
 
   let outFile = settings.outFile || "tmp"
   let outDir = settings.outDir || paths.defaultOutDir()
 
-  let ext = settings.backend == "c" ? ".c" : ".cu"
+  let ext = settings.backend == "c-old" ? ".c" : ".cu"
 
   let cFile = path.join(outDir, outFile + ext)
   let out = path.join(outDir, outFile)
@@ -1891,7 +1892,7 @@ let generateC = (q, ir, settings) => {
   let needsYYJSON = !!(inputFiles["json"] || inputFiles["ndjson"] || usesYYJSON)
   let needsCublas = backend == "cuda"
 
-  let compiler = settings.backend == "c" ? (settings.compiler || "gcc") : "nvcc"
+  let compiler = settings.backend == "c-old" ? (settings.compiler || "gcc") : "nvcc"
   let optFlags = settings.optFlags || ["-O3"]
 
   async function func() {

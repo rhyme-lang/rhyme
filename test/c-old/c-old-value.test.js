@@ -1,15 +1,15 @@
-const value = require("../../src/cgen/value/value")
+const value = require("../../src/c-old/value/value")
 const { typing, types } = require('../../src/typing')
-const { c } = require("../../src/cgen/utils")
+const { c } = require("../../src/c-old/utils")
 
 const fs = require("fs").promises
 const path = require("path")
 const { execFile } = require("child_process")
-const paths = require("../../src/cgen/paths")
-const { prepareRuntime } = require('../../src/cgen/codegen')
+const paths = require("../../src/c-utils/paths")
+const { prepareRuntime } = require('../../src/c-old/codegen')
 
 // argv array rather than a shell string, to match how the compiler is driven
-// in cgen/codegen.js -- both outDir and the runtime path may contain spaces
+// in c-old/codegen.js -- both outDir and the runtime path may contain spaces
 let run = (file, args) => {
   return new Promise((resolve, reject) => {
     execFile(file, args, (err, stdout, stderr) => {

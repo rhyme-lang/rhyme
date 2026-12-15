@@ -1,7 +1,7 @@
 // C text helpers for the c-new backend (src/c-codegen.js): its naming scheme
 // and literals -- symbols, string literals, slot key arrays, indentation.
 // Pure string functions; they know nothing about the IR or about value
-// representations (cnew/value.js). Generic C syntax is in cgen/c-emitter.js.
+// representations (cnew/value.js). Generic C syntax is in c-utils/c-emitter.js.
 
 // Rhyme variable -> C identifier: *A -> xA, D0 -> D0. Same as quoteVar in
 // simple-codegen.js.

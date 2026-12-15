@@ -3,7 +3,7 @@ const { compile } = require('../../src/simple-eval')
 const { typing, types } = require('../../src/typing')
 
 const fs = require('fs/promises')
-const { prepareRuntime } = require('../../src/cgen/codegen')
+const { prepareRuntime } = require('../../src/c-old/codegen')
 
 let outDir = "out/basic"
 
@@ -52,7 +52,7 @@ let region = rh`loadJSON "./data/json/basic/region.json" ${regionSchema}`
 test("plainSumTest", async () => {
   let query = rh`sum(${data}.*A.value)`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "plainSumTest" })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "plainSumTest" })
   let res = await func()
 
   expect(JSON.parse(res)).toEqual(60)
@@ -61,7 +61,7 @@ test("plainSumTest", async () => {
 test("plainAverageTest", async () => {
   let query = api.fdiv(api.sum(rh`${data}.*.value`), api.count(rh`${data}.*.value`))
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "plainAverageTest" })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "plainAverageTest" })
   let res = await func()
 
   expect(JSON.parse(res)).toEqual(20)
@@ -70,7 +70,7 @@ test("plainAverageTest", async () => {
 test("uncorrelatedAverageTest", async () => {
   let query = api.fdiv(api.sum(rh`${data}.*A.value`), api.count(rh`${data}.*B.value`))
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "uncorrelatedAverageTest" })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "uncorrelatedAverageTest" })
   let res = await func()
 
   expect(JSON.parse(res)).toEqual(20)
@@ -81,7 +81,7 @@ test("groupByTest", async () => {
     ${data}.*.key: sum(${data}.*.value)
   }`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "groupByTest", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "groupByTest", enableOptimizations: false })
   let res = await func()
 
   // total is currectly ignored but it is constructed in the code
@@ -94,7 +94,7 @@ test("groupByAverageTest", async () => {
     ${data}.*.key: ${avg(rh`${data}.*.value`)}
   }`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "groupByAverageTest", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "groupByAverageTest", enableOptimizations: false })
   let res = await func()
 
   // total is currectly ignored but it is constructed in the code
@@ -106,7 +106,7 @@ test("groupByRelativeSum", async () => {
     ${data}.*.key: sum(${data}.*.value) / sum(${data}.*B.value)
   }`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "groupByRelativeSum", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "groupByRelativeSum", enableOptimizations: false })
   let res = await func()
 
   expect(JSON.parse(res)).toEqual({ "A": 0.6667, "B": 0.3333 })
@@ -119,7 +119,7 @@ test("nestedGroupAggregateTest", async () => {
     }
   }`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "nestedGroupAggregateTest", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "nestedGroupAggregateTest", enableOptimizations: false })
   let res = await func()
 
   let expected = {
@@ -141,7 +141,7 @@ test("joinSimpleTest1", async () => {
   }`
 
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "joinSimpleTest1", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "joinSimpleTest1", enableOptimizations: false })
   let res = await func()
 
   let expected = {
@@ -166,7 +166,7 @@ test("joinSimpleTest1B", async () => {
   }`
 
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "joinSimpleTest1B", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "joinSimpleTest1B", enableOptimizations: false })
   let res = await func()
 
   let expected = {
@@ -189,7 +189,7 @@ test("joinSimpleTest2", async () => {
     }
   }`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "joinSimpleTest2", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "joinSimpleTest2", enableOptimizations: false })
   let res = await func()
 
   let expected = {
@@ -209,7 +209,7 @@ test("joinWithAggrTest", async () => {
     ${q1}.(${country}.*.country): sum ${country}.*.population
   }`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "joinWithAggrTest", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "joinWithAggrTest", enableOptimizations: false })
   let res = await func()
 
   let expected = { "Asia": 50, "Europe": 20 }
@@ -220,7 +220,7 @@ test("joinWithAggrTest", async () => {
 test("arrayTest1", async () => {
   let query = rh`sum(sum(${data}.*.value))`
 
-  let func = await compile(query, { backend: "c", outDir, outFile: "arrayTest1", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "arrayTest1", enableOptimizations: false })
   let res = await func()
 
   expect(JSON.parse(res)).toEqual(60)
@@ -228,7 +228,7 @@ test("arrayTest1", async () => {
 
 test("arrayTest3", async () => {
   let query = rh`{ ${data}.*.key: [{ foo: ${data}.*.value }] }`
-  let func = await compile(query, { backend: "c", outDir, outFile: "arrayTest3", enableOptimizations: false })
+  let func = await compile(query, { backend: "c-old", outDir, outFile: "arrayTest3", enableOptimizations: false })
   let res = await func()
 
   let expected = { A: [{ foo: 10 }, { foo: 30 }], B: [{ foo: 20 }] }

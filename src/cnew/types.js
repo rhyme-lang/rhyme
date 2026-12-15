@@ -2,7 +2,7 @@
 // to what the c-new backend computes them as.
 //
 // Where a value has a concrete type, c-new computes in its C type with C's
-// own operators, as the old "c" backend does: a u32 is a uint32_t, and
+// own operators, as the c-old backend does: a u32 is a uint32_t, and
 // overflow is not handled for now. An accumulator is 64-bit (typing's
 // widenAccumulator). JS semantics -- the boxed runtime -- remain for values
 // whose type is unknown or mixed. Away from overflow the two agree.
@@ -34,7 +34,7 @@
 const { typing, props } = require("../typing")
 
 // The C type of each primitive Rhyme type a scalar can have. Numbers as in
-// the old "c" backend (cgen/utils.js cTypes); booleans as C bool.
+// the c-old backend (c-old/utils.js cTypes); booleans as C bool.
 const cTypes = {
   boolean: "bool",
   u8: "uint8_t", u16: "uint16_t", u32: "uint32_t", u64: "uint64_t",

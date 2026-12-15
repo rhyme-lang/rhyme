@@ -7,7 +7,7 @@
 
 const fs = require("fs")
 const path = require("path")
-const build = require("../../src/cgen/build")
+const build = require("../../src/c-utils/build")
 const { value, asBoxed, cDeclType, guard, presentOf } = require("../../src/cnew/value")
 const { unboxedType, mayBeMissing } = require("../../src/cnew/types")
 const { typing, types, props } = require("../../src/typing")

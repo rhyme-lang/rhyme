@@ -2,7 +2,7 @@ const { rh, api } = require('../../src/rhyme')
 const { compile } = require('../../src/simple-eval')
 const { typing, types } = require('../../src/typing')
 const fs = require("fs")
-const { prepareRuntime } = require('../../src/cgen/codegen')
+const { prepareRuntime } = require('../../src/c-old/codegen')
 
 let outDir = "out/json-bench"
 
@@ -49,7 +49,7 @@ let schema = typing.parseType({
 let bluesky = rh`loadNDJSON ${blueskyFile} ${schema}`
 
 let settings = {
-  backend: "c",
+  backend: "c-old",
   schema: types.never,
   outDir,
   hashSize: 524288,

@@ -1,7 +1,7 @@
 // Typed values in the c-new backend (src/c-codegen.js, "typed values"):
 // queries compiled with a schema, run as C, and compared with the js backend
 // compiled with the same schema. Typed c-new computes with C's operators and
-// does not handle overflow (as the old "c" backend), so the inputs stay clear
+// does not handle overflow (as the c-old backend), so the inputs stay clear
 // of it.
 //
 // The rest of the test corpus has few operations on typed data (comparisons,

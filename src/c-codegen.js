@@ -3,7 +3,7 @@
 // Emits a C program whose main() evaluates the query and prints the result as
 // JSON on stdout; the compiled binary is wrapped in an async function that
 // runs it. Compiler driving -- yyjson caching, include paths -- is shared with
-// the other C backends through cgen/build.js.
+// the other C backends through c-utils/build.js.
 //
 // Input: the statement list produced by opt-loopgen (scheduleC2, the default
 // for c-new) or simple-loopgen (emitLoops, optLoopgen: false) -- the same
@@ -27,7 +27,7 @@
 // (gets, refs, pure ops) are computed once per block (see "common
 // subexpressions" below), and each input file is parsed once.
 //
-// Generic C syntax builders are in cgen/c-emitter.js (shared with the "c"
+// Generic C syntax builders are in c-utils/c-emitter.js (shared with the c-old
 // backend), c-new's naming and literals (symbols, string literals, key
 // arrays, indentation) in cnew/utils.js, value representations in
 // cnew/value.js, the kinds of types in cnew/types.js.
@@ -54,7 +54,7 @@
 //   input, loadJSON     yyjson_val *inp_j / in<k>_j and rh_val inp / in<k>,
 //                       parsed once at the top of main()
 
-const build = require("./cgen/build")
+const build = require("./c-utils/build")
 const { pretty } = require("./prettyprint")
 const { REPR, value, unionDeps, asBoxed, cDeclType, presentOf, cConst } = require("./cnew/value")
 const { cTypes, cTypeOf, isNumberType, isIntegerType, boxClass, unboxedType, mayBeMissing } = require("./cnew/types")
@@ -62,7 +62,7 @@ const { planStorage } = require("./cnew/storage")
 const { reducerOf, startValue } = require("./cnew/reducers")
 // helpers shared with the js emitter
 const { initRequired, isFresh, updateKeys, keyNumVar } = require("./simple-codegen")
-const { c } = require("./cgen/c-emitter")
+const { c } = require("./c-utils/c-emitter")
 const { cVar, tmpSym, genSym, projSym, cStr, cKeys, indent } = require("./cnew/utils")
 
 
@@ -281,7 +281,7 @@ let killWrites = (scope, stms) => { for (let d of stms.flatMap(killsOf)) kill(sc
 //   comparison         the boolean true, present where the test holds
 //   input container    json: a yyjson_val*
 //
-// Operations use C's own operators in the C types, as the old "c" backend
+// Operations use C's own operators in the C types, as the c-old backend
 // does; overflow is not handled. Typed reads of input check the type and
 // abort on a mismatch (rh_j_<type>, the schema is a contract).
 //
@@ -414,7 +414,7 @@ let getValue = (src, key) => {
   return value.boxed(c.call("rh_get", asBoxed(src).expr, asBoxed(key).expr), opts)
 }
 
-// Typed arithmetic with C's own operators, as the old "c" backend does, on
+// Typed arithmetic with C's own operators, as the c-old backend does, on
 // scalars a and b of the operation's type t: an operand of another type is
 // cast to t first (asScalar), since C's usual conversions differ from
 // typing's (u32 + i16 is i64 to typing; in C the i16 becomes unsigned, and
@@ -496,7 +496,7 @@ let typedChoice = (scope, type, cond, a, b, aGuarded = false) => {
     maybeMissing: (!aGuarded && x.maybeMissing) || y.maybeMissing }
 }
 
-// convert_<t> on a typed number or boolean: a C cast, as in the old "c"
+// convert_<t> on a typed number or boolean: a C cast, as in the c-old
 // backend
 let typedConvert = (scope, t, x) => {
   let from = typeOfValue(x)
@@ -1708,7 +1708,7 @@ let outFileName = (code, settings) => {
 let buildBinary = (code, settings = {}, explain = {}) => {
   const fs = require('fs').promises
   const path = require('path')
-  const paths = require('./cgen/paths')
+  const paths = require('./c-utils/paths')
 
   let buildSettings = {
     compiler: settings.compiler || "clang",

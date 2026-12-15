@@ -5,7 +5,7 @@
 
 const fs = require("fs")
 const path = require("path")
-const build = require("../../src/cgen/build")
+const build = require("../../src/c-utils/build")
 
 let outDir = path.join(__dirname, "../../out/cnew-table")
 

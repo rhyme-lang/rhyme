@@ -2,7 +2,7 @@ const { typing } = require('../typing')
 const { prettyType } = require('../prettyprint')
 const { symbol } = require("./symbol")
 // generic C syntax builders, shared with the c-new backend
-const { c } = require("./c-emitter")
+const { c } = require("../c-utils/c-emitter")
 
 let cTypes = {
   // any:  "rh",

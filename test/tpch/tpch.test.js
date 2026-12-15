@@ -18,7 +18,7 @@ if (!hasData)
 let testTPCH = hasData ? test : test.skip
 
 let settings = {
-  backend: "c",
+  backend: "c-old",
   schema: types.never,
   outDir,
   hashSize: 16777216,

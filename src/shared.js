@@ -128,10 +128,10 @@ ops.stateful["any?"] = true
 
 let backends = exports.backends = {
   "js":    true,
-  "c":     true,
-  "cuda":  true,
+  "c-new": true, // src/c-codegen.js + src/cnew, on runtime/rhyme_rt.h
+  "c-old": true, // src/c-old, the original C backend, on runtime/rhyme.h
+  "cuda":  true, // src/c-old as well
   "cpp":   true,
-  "c-new": true,
 }
 
 // Unknown names used to fall through to the js backend silently, which meant
