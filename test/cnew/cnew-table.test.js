@@ -220,6 +220,92 @@ test("tabGrowth", async () => {
   expect(out).toEqual(["100000 20000 0 -1"])
 })
 
+// a record value: one column per field, of its own C type, at one position
+// per key -- zeroed on insert, kept through growth, each column apart
+test("tabRecordColumns", async () => {
+  // { data.*A.key: { total: sum(data.*A.value), n: count(..), lo: min(..) } }
+  // over 3000 keys (past the first allocation), each seen twice
+  let out = await runC("columns", `
+    static const uint8_t cols[] = { RH_TV_F64, RH_TV_U32, RH_TV_I16 };
+    static const char *const names[] = { "total", "n", "lo" };
+    static const rh_ttype ty = { false, 0, NULL, 3, cols, names };
+    rh_tab *t = rh_tab_new(&ty);
+    bool c; int bad = 0, zeroed = 1;
+    for (int r = 0; r < 2; r++)
+      for (int64_t k = 0; k < 3000; k++) {
+        uint32_t p = rh_tab_put_i(t, k, &c);
+        if (c != (r == 0) || p != (uint32_t)k) bad++;
+        if (c) {
+          zeroed &= RH_TAB_COL(t, double, 0, p) == 0 && RH_TAB_COL(t, uint32_t, 1, p) == 0 && RH_TAB_COL(t, int16_t, 2, p) == 0;
+          RH_TAB_COL(t, int16_t, 2, p) = INT16_MAX;
+        }
+        double v = (double)(k % 100) + 0.5 * r;
+        RH_TAB_COL(t, double, 0, p) += v;
+        RH_TAB_COL(t, uint32_t, 1, p) += 1;
+        if ((int16_t)(k - r) < RH_TAB_COL(t, int16_t, 2, p)) RH_TAB_COL(t, int16_t, 2, p) = (int16_t)(k - r);
+      }
+    for (int64_t k = 0; k < 3000; k++) {
+      uint32_t p = (uint32_t)rh_tab_find_i(t, k);
+      if (RH_TAB_COL(t, double, 0, p) != 2.0 * (double)(k % 100) + 0.5) bad++;
+      if (RH_TAB_COL(t, uint32_t, 1, p) != 2) bad++;
+      if (RH_TAB_COL(t, int16_t, 2, p) != (int16_t)(k - 1)) bad++;
+    }
+    printf("%u %u %d %d %d\\n", t->count, rh_tt_ncols(&ty), rh_tt_ncols(&t_int_u64), zeroed, bad);
+  `, decls)
+  expect(out).toEqual(["3000 3 1 1 0"])
+})
+
+// boxed code sees a record table's value at a key as a row (RH_ROW): an
+// object read in place, fields in the record's order
+test("tabRecordRows", async () => {
+  let out = await runC("rows", `
+    static const uint8_t cols[] = { RH_TV_F64, RH_TV_U64, RH_TV_STR };
+    static const char *const names[] = { "total", "1", "who" };
+    static const rh_ttype ty = { true, 0, NULL, 3, cols, names };
+    bool c;
+    rh_tab *t = rh_tab_new(&ty);
+    const char *keys[] = { "a", "b" };
+    for (int i = 0; i < 2; i++) {
+      uint32_t p = rh_tab_put_s(t, S(keys[i]), &c);
+      RH_TAB_COL(t, double, 0, p) = 1.5 + i;
+      RH_TAB_COL(t, uint64_t, 1, p) = 10 + i;
+      RH_TAB_COL(t, rh_str, 2, p) = S(i ? "y" : "x");
+    }
+    rh_val tv = rh_tabv(t);
+    println(tv);
+    iter(tv);
+    // a row, by key; its fields by name -- "1" and 1 name the same field
+    rh_val a = rh_get(tv, SV("a")), b = rh_get(tv, SV("b"));
+    printf("%d %d\\n", a.tag == RH_ROW, rh_is_obj(a));
+    println(a);
+    iter(b);
+    println(rh_get(a, SV("total"))); println(rh_get(a, rh_i64(1))); println(rh_get(a, SV("1")));
+    println(rh_get(b, SV("who"))); println(rh_get(b, SV("x"))); println(rh_get(b, rh_undef));
+    // the same row is the same object; another row is not
+    printf("%d %d\\n", rh_strict_eq(a, rh_get(tv, SV("a"))), rh_strict_eq(a, b));
+    rh_str s = rh_to_string(a); printf("%.*s\\n", (int)s.len, s.ptr);
+    // a write copies it into a map; the table is unchanged
+    rh_val m = a;
+    *rh_slot(&m, (rh_val[]){SV("extra")}, 1) = rh_i64(7);
+    printf("%d ", m.tag == RH_MAP); println(m); println(a);
+    rh_val u = rh_update_init(b);
+    printf("%d ", u.tag == RH_MAP); println(u);
+  `, decls)
+  expect(out).toEqual([
+    '{"a":{"total":1.5,"1":10,"who":"x"},"b":{"total":2.5,"1":11,"who":"y"}}',
+    '"a":{"total":1.5,"1":10,"who":"x"} "b":{"total":2.5,"1":11,"who":"y"}',
+    "1 1",
+    '{"total":1.5,"1":10,"who":"x"}',
+    '"total":2.5 1:11 "who":"y"',
+    "1.5", "10", "10",
+    '"y"', "undefined", "undefined",
+    "1 0",
+    "[object Object]",
+    '1 {"total":1.5,"1":10,"who":"x","extra":7}', '{"total":1.5,"1":10,"who":"x"}',
+    '1 {"total":2.5,"1":11,"who":"y"}',
+  ])
+})
+
 
 // ----- generated code -----
 //

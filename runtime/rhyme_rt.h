@@ -113,6 +113,8 @@ enum {
   RH_ARR,
   RH_MAP,
   RH_TAB, // a typed table (see typed tables), viewed as an object
+  RH_ROW, // a record at a position of a typed table, viewed as an object:
+          // u.tab the table, len the position (see typed tables)
 };
 
 typedef struct {
@@ -239,7 +241,7 @@ static inline bool rh_is_arr(rh_val v) {
   return v.tag == RH_ARR || (v.tag == RH_JSON && yyjson_is_arr(v.u.json));
 }
 static inline bool rh_is_obj(rh_val v) {
-  return v.tag == RH_MAP || v.tag == RH_TAB || (v.tag == RH_JSON && yyjson_is_obj(v.u.json));
+  return v.tag == RH_MAP || v.tag == RH_TAB || v.tag == RH_ROW || (v.tag == RH_JSON && yyjson_is_obj(v.u.json));
 }
 
 // ----- string helpers -----
@@ -557,6 +559,8 @@ static inline bool rh_strict_eq(rh_val a, rh_val b) {
     case RH_ARR: return a.u.arr == b.u.arr;
     case RH_MAP: return a.u.map == b.u.map;
     case RH_TAB: return a.u.tab == b.u.tab;
+    // a row is the object at its position: reading it twice gives the same
+    case RH_ROW: return a.u.tab == b.u.tab && a.len == b.len;
     default: return false;
   }
 }
@@ -1025,9 +1029,10 @@ static inline void rh_map_set(rh_map *m, rh_val key, rh_val v) { rh_map_set_k(m,
 //
 // The unboxed form of a keyed tmp (src/cnew/storage.js): one table per key
 // level, holding keys of one C type -- int64_t or rh_str -- and values of one
-// C type, or a child table for the next level. Columns rather than entries:
-// keys[pos] and vals[pos], in insertion order, with an open-addressed index
-// from hash to position, as rh_map has.
+// C type, or a child table for the next level; or, for a record, one value
+// column per field, each of its own C type. Columns rather than entries:
+// keys[pos] and col[k][pos], in insertion order, with an open-addressed
+// index from hash to position, as rh_map has.
 //
 // Generated code works with positions. A position never changes once given --
 // nothing is deleted, and growing copies the columns in order -- so code may
@@ -1037,7 +1042,13 @@ static inline void rh_map_set(rh_map *m, rh_val key, rh_val v) { rh_map_set_k(m,
 //   if (c) RH_TAB_VAL(t, uint64_t, p) = 0;            // a new entry: init
 //   RH_TAB_VAL(t, uint64_t, p) += x;                  // update
 //
-// A new entry's value is zeroed, and an entry is a key the query stored a
+// A record's fields share the position: RH_TAB_COL(t, T, k, p) is field k.
+// Boxed code sees the record at a position as a row (rh_rowv, tag RH_ROW):
+// the table and the position, the fields read in place, as a table is --
+// nothing is copied. The fields are all there: a record table holds only
+// fields defined at every key (optimizer.elimCopies).
+//
+// A new entry's values are zeroed, and an entry is a key the query stored a
 // value for: there is no separate presence flag.
 //
 // Keys are typed, so a table never holds two spellings of one property: an
@@ -1059,28 +1070,44 @@ static const uint8_t rh_tv_size[] = {
   sizeof(rh_str), sizeof(struct rh_tab *),
 };
 
-// one level's type: static const in the generated code
+// One level's type: static const in the generated code. A level holds one
+// value column, of type val, or -- for a record (a group-by whose value is a
+// record of aggregates, folded into its fields) -- ncols columns, one per
+// field, of types cols[k] and named names[k], in the record's order. The
+// column fields come last, so that { str_keys, RH_TV_*, child } is a
+// one-column type: cols NULL.
 typedef struct rh_ttype {
   bool str_keys;                  // rh_str keys, else int64_t
-  uint8_t val;                    // RH_TV_*
+  uint8_t val;                    // RH_TV_*: the one column's type
   const struct rh_ttype *child;   // RH_TV_TAB: the next level's type
+  uint8_t ncols;                  // with cols: the number of columns
+  const uint8_t *cols;            // NULL: one column, val; else RH_TV_* each
+  const char *const *names;       // with cols: each column's field name
 } rh_ttype;
+
+static inline uint32_t rh_tt_ncols(const rh_ttype *ty) { return ty->cols ? ty->ncols : 1; }
+static inline uint8_t rh_tt_col(const rh_ttype *ty, uint32_t k) { return ty->cols ? ty->cols[k] : ty->val; }
 
 typedef struct rh_tab {
   const rh_ttype *ty;
   uint32_t count, cap;
   union { int64_t *i; rh_str *s; } keys;
   uint32_t *hash;    // string keys: each key's hash, kept for reindexing
-  void *vals;        // cap values of ty->val's C type
   int32_t *index;    // open-addressed, -1 empty, else a position
   uint32_t index_cap;
+  // the value columns, cap values each of its C type (rh_tt_col): inline,
+  // so that a column's base is at a fixed offset, one load from t
+  void *col[];
 } rh_tab;
 
-// the value at a position, as an lvalue of its C type
-#define RH_TAB_VAL(t, T, pos) (((T *)(t)->vals)[pos])
+// the value at a position, as an lvalue of its C type: of column k, or of
+// the one column
+#define RH_TAB_COL(t, T, k, pos) (((T *)(t)->col[k])[pos])
+#define RH_TAB_VAL(t, T, pos) RH_TAB_COL(t, T, 0, pos)
 
 static inline rh_tab *rh_tab_new(const rh_ttype *ty) {
-  rh_tab *t = (rh_tab *)rh_alloc(sizeof(rh_tab));
+  uint32_t ncols = rh_tt_ncols(ty);
+  rh_tab *t = (rh_tab *)rh_alloc(sizeof(rh_tab) + sizeof(void *) * ncols);
   t->ty = ty;
   t->count = 0;
   t->cap = 8;
@@ -1091,7 +1118,8 @@ static inline rh_tab *rh_tab_new(const rh_ttype *ty) {
     t->keys.i = (int64_t *)rh_alloc(sizeof(int64_t) * t->cap);
     t->hash = NULL;
   }
-  t->vals = rh_alloc((size_t)rh_tv_size[ty->val] * t->cap);
+  for (uint32_t k = 0; k < ncols; k++)
+    t->col[k] = rh_alloc((size_t)rh_tv_size[rh_tt_col(ty, k)] * t->cap);
   t->index_cap = 16;
   t->index = (int32_t *)rh_alloc(sizeof(int32_t) * t->index_cap);
   memset(t->index, 0xff, sizeof(int32_t) * t->index_cap);
@@ -1120,10 +1148,10 @@ RH_OUT_OF_LINE void rh_tab_reindex(rh_tab *t, uint32_t cap) {
   t->index_cap = cap;
 }
 
-// A new entry at index slot p, its value zeroed; the caller stores the key.
-// The slow path of rh_tab_put_*.
+// A new entry at index slot p, each of its columns zeroed; the caller stores
+// the key. The slow path of rh_tab_put_*.
 RH_OUT_OF_LINE uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
-  size_t vs = rh_tv_size[t->ty->val];
+  uint32_t ncols = rh_tt_ncols(t->ty);
   if (t->count == t->cap) {
     size_t n = t->cap;
     if (t->ty->str_keys) {
@@ -1132,12 +1160,18 @@ RH_OUT_OF_LINE uint32_t rh_tab_add(rh_tab *t, uint32_t p) {
     } else {
       t->keys.i = (int64_t *)rh_tab_regrow(t->keys.i, n * sizeof(int64_t), 2 * n * sizeof(int64_t));
     }
-    t->vals = rh_tab_regrow(t->vals, n * vs, 2 * n * vs);
+    for (uint32_t k = 0; k < ncols; k++) {
+      size_t vs = rh_tv_size[rh_tt_col(t->ty, k)];
+      t->col[k] = rh_tab_regrow(t->col[k], n * vs, 2 * n * vs);
+    }
     t->cap *= 2;
   }
   uint32_t pos = t->count++;
   t->index[p] = (int32_t)pos;
-  memset((char *)t->vals + pos * vs, 0, vs);
+  for (uint32_t k = 0; k < ncols; k++) {
+    size_t vs = rh_tv_size[rh_tt_col(t->ty, k)];
+    memset((char *)t->col[k] + pos * vs, 0, vs);
+  }
   return pos;
 }
 
@@ -1186,7 +1220,8 @@ RH_HOT uint32_t rh_tab_put_s(rh_tab *t, rh_str k, bool *created) {
   return pos;
 }
 
-// The child table at a position of an RH_TV_TAB table, created on first use.
+// The child table at a position of an RH_TV_TAB table (its one column),
+// created on first use.
 RH_HOT rh_tab *rh_tab_child(rh_tab *t, uint32_t pos) {
   rh_tab **c = &RH_TAB_VAL(t, rh_tab *, pos);
   if (!*c) *c = rh_tab_new(t->ty->child);
@@ -1203,24 +1238,44 @@ static inline rh_val rh_tabv(rh_tab *t) {
   return v;
 }
 
-// the value at a position, boxed
-static inline rh_val rh_tab_val(const rh_tab *t, uint32_t pos) {
-  switch (t->ty->val) {
-    case RH_TV_BOOL: return rh_bool(RH_TAB_VAL(t, bool, pos));
-    case RH_TV_U8: return rh_i64(RH_TAB_VAL(t, uint8_t, pos));
-    case RH_TV_U16: return rh_i64(RH_TAB_VAL(t, uint16_t, pos));
-    case RH_TV_U32: return rh_i64(RH_TAB_VAL(t, uint32_t, pos));
-    case RH_TV_U64: return rh_u64v(RH_TAB_VAL(t, uint64_t, pos));
-    case RH_TV_I8: return rh_i64(RH_TAB_VAL(t, int8_t, pos));
-    case RH_TV_I16: return rh_i64(RH_TAB_VAL(t, int16_t, pos));
-    case RH_TV_I32: return rh_i64(RH_TAB_VAL(t, int32_t, pos));
-    case RH_TV_I64: return rh_i64(RH_TAB_VAL(t, int64_t, pos));
-    case RH_TV_F32: return rh_f64(RH_TAB_VAL(t, float, pos));
-    case RH_TV_F64: return rh_f64(RH_TAB_VAL(t, double, pos));
-    case RH_TV_STR: return rh_box_str(RH_TAB_VAL(t, rh_str, pos));
-    case RH_TV_TAB: return rh_tabv(RH_TAB_VAL(t, rh_tab *, pos));
+// the record at a position of a record table, as an object
+static inline rh_val rh_rowv(rh_tab *t, uint32_t pos) {
+  rh_val v = {RH_ROW, pos, {0}};
+  v.u.tab = t;
+  return v;
+}
+
+// One cell, column k at a position, boxed: a scalar or string as its value,
+// a child table as its view (rh_tabv). Always a single column's value.
+static inline rh_val rh_tab_cell(const rh_tab *t, uint32_t k, uint32_t pos) {
+  switch (rh_tt_col(t->ty, k)) {
+    case RH_TV_BOOL: return rh_bool(RH_TAB_COL(t, bool, k, pos));
+    case RH_TV_U8: return rh_i64(RH_TAB_COL(t, uint8_t, k, pos));
+    case RH_TV_U16: return rh_i64(RH_TAB_COL(t, uint16_t, k, pos));
+    case RH_TV_U32: return rh_i64(RH_TAB_COL(t, uint32_t, k, pos));
+    case RH_TV_U64: return rh_u64v(RH_TAB_COL(t, uint64_t, k, pos));
+    case RH_TV_I8: return rh_i64(RH_TAB_COL(t, int8_t, k, pos));
+    case RH_TV_I16: return rh_i64(RH_TAB_COL(t, int16_t, k, pos));
+    case RH_TV_I32: return rh_i64(RH_TAB_COL(t, int32_t, k, pos));
+    case RH_TV_I64: return rh_i64(RH_TAB_COL(t, int64_t, k, pos));
+    case RH_TV_F32: return rh_f64(RH_TAB_COL(t, float, k, pos));
+    case RH_TV_F64: return rh_f64(RH_TAB_COL(t, double, k, pos));
+    case RH_TV_STR: return rh_box_str(RH_TAB_COL(t, rh_str, k, pos));
+    case RH_TV_TAB: return rh_tabv(RH_TAB_COL(t, rh_tab *, k, pos));
     default: return rh_undef;
   }
+}
+
+// The entry at a position -- the value its key holds -- boxed: a record's
+// row, a view of its columns (rh_rowv), or else the one column's cell.
+static inline rh_val rh_tab_entry(rh_tab *t, uint32_t pos) {
+  return t->ty->cols ? rh_rowv(t, pos) : rh_tab_cell(t, 0, pos);
+}
+
+// a field name of a record table, as a canonical map key, as rh_tab_key
+static inline rh_val rh_row_key(const rh_tab *t, uint32_t k) {
+  const char *n = t->ty->names[k];
+  return rh_to_key(rh_strv(n, (uint32_t)strlen(n)));
 }
 
 // the key at a position, as a canonical map key: an integer key that is an
@@ -1261,7 +1316,19 @@ static inline rh_val rh_tab_get(const rh_tab *t, rh_val key) {
     else if (!rh_str_int_of(rh_val_str(k), &i)) return rh_undef;
     pos = rh_tab_find_i(t, i);
   }
-  return pos < 0 ? rh_undef : rh_tab_val(t, (uint32_t)pos);
+  return pos < 0 ? rh_undef : rh_tab_entry((rh_tab *)t, (uint32_t)pos);
+}
+
+// row[key] for any key: the field it names, or undefined
+static inline rh_val rh_row_get(rh_val row, rh_val key) {
+  const rh_tab *t = row.u.tab;
+  char buf[16];
+  rh_str k = rh_key_name(rh_to_key(key), buf);
+  for (uint32_t i = 0; i < t->ty->ncols; i++) {
+    const char *n = t->ty->names[i];
+    if (rh_str_eq(k, rh_str_lit(n, (uint32_t)strlen(n)))) return rh_tab_cell(t, i, row.len);
+  }
+  return rh_undef;
 }
 
 // ----- arrays -----
@@ -1370,7 +1437,7 @@ static inline rh_val rh_pure_flatten(int n, ...) {
 // same tmp3[K4] for every K5 -- and without it they would all share one map,
 // so a later update to one would be visible through all of them.
 //
-// update_init copies whatever has typeof "object": a map, a typed table or a
+// update_init copies whatever has typeof "object": a map, a typed table or row, a
 // borrowed JSON object (materialized, since the copy has to be mutable), an array (spread
 // into index keys 0, 1, ...) and null (spread into {}). Anything else
 // comes back unchanged, matching update_init's own `return x0`.
@@ -1386,9 +1453,16 @@ static inline rh_val rh_update_init(rh_val v) {
     rh_tab *t = v.u.tab;
     rh_map *m = rh_map_new();
     for (uint32_t i = 0; i < t->count; i++) {
-      rh_val x = rh_tab_val(t, i);
+      rh_val x = rh_tab_entry(t, i);
       if (!rh_is_undef(x)) rh_map_set_k(m, rh_tab_key(t, i), x);
     }
+    return rh_mapv(m);
+  }
+  if (v.tag == RH_ROW) {
+    rh_tab *t = v.u.tab;
+    rh_map *m = rh_map_new();
+    for (uint32_t k = 0; k < t->ty->ncols; k++)
+      rh_map_set_k(m, rh_row_key(t, k), rh_tab_cell(t, k, v.len));
     return rh_mapv(m);
   }
   if (v.tag == RH_JSON && yyjson_is_obj(v.u.json)) {
@@ -1655,6 +1729,7 @@ static inline rh_val rh_get(rh_val obj, rh_val key) {
   uint32_t i;
   if (obj.tag == RH_MAP) return rh_map_get(obj.u.map, key);
   if (obj.tag == RH_TAB) return rh_tab_get(obj.u.tab, key);
+  if (obj.tag == RH_ROW) return rh_row_get(obj, key);
   if (obj.tag == RH_ARR) {
     if (!rh_index(key, &i) || i >= obj.u.arr->count) return rh_undef;
     return obj.u.arr->items[i];
@@ -1741,6 +1816,7 @@ static inline rh_iter rh_iter_begin(rh_val v) {
   it.obj = v;
   if (v.tag == RH_MAP) it.n = v.u.map->count;
   else if (v.tag == RH_TAB) it.n = v.u.tab->count;
+  else if (v.tag == RH_ROW) it.n = v.u.tab->ty->ncols;
   else if (v.tag == RH_ARR) it.n = v.u.arr->count;
   else if (v.tag == RH_JSON) it.json = rh_jit_begin(v.u.json);
   return it;
@@ -1760,7 +1836,7 @@ static inline bool rh_iter_next(rh_iter *it, rh_val *key, rh_val *val) {
     it->i += cp >= 0x10000 ? 2 : 1;
     return true;
   }
-  if (it->obj.tag == RH_MAP || it->obj.tag == RH_TAB || it->obj.tag == RH_ARR) {
+  if (it->obj.tag == RH_MAP || it->obj.tag == RH_TAB || it->obj.tag == RH_ROW || it->obj.tag == RH_ARR) {
     // entries holding undefined are skipped, as rt.entries skips them -- a
     // slot rh_slot created but nothing filled, say. (Input containers have
     // none: JSON has no undefined.)
@@ -1772,8 +1848,11 @@ static inline bool rh_iter_next(rh_iter *it, rh_val *key, rh_val *val) {
         v = e->val;
         *key = e->key;
       } else if (it->obj.tag == RH_TAB) {
-        v = rh_tab_val(it->obj.u.tab, i);
+        v = rh_tab_entry(it->obj.u.tab, i);
         *key = rh_tab_key(it->obj.u.tab, i);
+      } else if (it->obj.tag == RH_ROW) {
+        v = rh_tab_cell(it->obj.u.tab, i, it->obj.len);
+        *key = rh_row_key(it->obj.u.tab, i);
       } else {
         v = it->obj.u.arr->items[i];
         *key = rh_i64(i);
@@ -1812,9 +1891,9 @@ static inline rh_val *rh_slot(rh_val *root, const rh_val *keys, int n) {
     if (rh_is_undef(keys[i])) return NULL;
     if (cur->tag != RH_MAP) {
       if (rh_is_nullish(*cur)) *cur = rh_mapv(rh_map_new());
-      // a borrowed input object or a table is read-only here: write into a
-      // copy of it
-      else if (cur->tag == RH_TAB || (cur->tag == RH_JSON && yyjson_is_obj(cur->u.json))) *cur = rh_update_init(*cur);
+      // a borrowed input object, a table or a row is read-only here: write
+      // into a copy of it
+      else if (cur->tag == RH_TAB || cur->tag == RH_ROW || (cur->tag == RH_JSON && yyjson_is_obj(cur->u.json))) *cur = rh_update_init(*cur);
       else return NULL; // not an object: cannot descend
     }
     rh_entry *e = rh_map_slot(cur->u.map, keys[i], NULL);
@@ -2053,11 +2132,25 @@ static inline void rh_print_map(rh_map *m) {
   putchar('}');
 }
 
-static inline void rh_print_tab(const rh_tab *t) {
+// a row: its fields in the record's order
+static inline void rh_print_row(rh_val row) {
+  const rh_tab *t = row.u.tab;
+  putchar('{');
+  for (uint32_t k = 0; k < t->ty->ncols; k++) {
+    if (k) putchar(',');
+    const char *n = t->ty->names[k];
+    rh_print_str(rh_str_lit(n, (uint32_t)strlen(n)));
+    putchar(':');
+    rh_print_val(rh_tab_cell(t, k, row.len));
+  }
+  putchar('}');
+}
+
+static inline void rh_print_tab(rh_tab *t) {
   putchar('{');
   bool first = true;
   for (uint32_t i = 0; i < t->count; i++) {
-    rh_val v = rh_tab_val(t, i);
+    rh_val v = rh_tab_entry(t, i);
     if (rh_is_undef(v)) continue;
     if (!first) putchar(',');
     first = false;
@@ -2116,6 +2209,7 @@ static inline void rh_print_val(rh_val v) {
     case RH_JSON: rh_print_json(v.u.json); break;
     case RH_MAP: rh_print_map(v.u.map); break;
     case RH_TAB: rh_print_tab(v.u.tab); break;
+    case RH_ROW: rh_print_row(v); break;
     case RH_ARR: {
       putchar('[');
       for (uint32_t i = 0; i < v.u.arr->count; i++) {
